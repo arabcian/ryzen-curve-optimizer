@@ -15,7 +15,8 @@
 // itself fails, the core climbs back towards stock by the step from the failure; the first value that
 // passes is its result. Excluded cores stay at stock.
 // The short probes include steady load and all ten boost/idle transitions. When every core is done, the
-// whole set is verified for 20 minutes (verifyTrial), including all-core loads up to the power limit. Correlated verification failures make the implicated
+// whole set is verified for 30 minutes (verifyTrial), including all-core loads up to the power limit and a thread
+// hopping between the undervolted cores. Correlated verification failures make the implicated
 // core(s) less negative; untraceable failures back off all undervolted cores; then it runs again.
 //
 // The state is a plain JSON snapshot (save / load), so a search interrupted by a crash can resume: the trial
@@ -28,6 +29,11 @@
 
 namespace cosearch {
 
+inline bool crossedSuspend(qint64 baselineNs, qint64 observedNs) {
+    constexpr qint64 minSuspendNs = 250000000;
+    return baselineNs >= 0 && observedNs > baselineNs && observedNs - baselineNs >= minSuspendNs;
+}
+
 enum class Mode { AllCore, PerCore };
 enum class Level { Fast, Medium, Long };
 
@@ -36,6 +42,7 @@ enum class Level { Fast, Medium, Long };
 struct Tuning {
     int allCoreStart = -5;  // all-core: first offset tried (per-core cores have their own start)
     int step = 1;           // per-core: descent after each pass / climb after a failed start, in CO points
+    bool refine = false;
     bool valid() const { return allCoreStart >= -50 && allCoreStart <= -1 && step >= 1 && step <= 10; }
     bool operator==(const Tuning &) const = default;
 };
@@ -48,8 +55,8 @@ struct LevelSpec {
     int confirmAllCore;  // confirmation: cycles with every core loaded
 };
 LevelSpec spec(Level l);
-/// Per-core: length of the final verification of the whole set (more with over 35 cores, see verifyTrial).
-inline constexpr int VERIFY_SECONDS = 1200;
+/// Per-core: length of the final verification of the whole set (more with over 44 cores, see verifyTrial).
+inline constexpr int VERIFY_SECONDS = 1800;
 QString name(Level l);
 std::optional<Level> levelFrom(const QString &s);
 
@@ -65,7 +72,17 @@ struct Core {
 struct Test {
     QStringList args;
     int seconds = 0;  // expected test length, without startup/reference overhead
+    bool own = false;  // the user's own stress program (ownTest): args[0] is the program
 };
+
+/// The user's own stress command as the last part of a verification round; nullopt when it is empty.
+std::optional<Test> ownTest(const QString &command, int minutes);
+/// How such a run counts. The program knows nothing of Ryzen Curve Optimizer, so only what every program has is used: whether it
+/// ran for the given time (`timeUp`: Ryzen Curve Optimizer ended it), its exit code or signal, and the messages of Prime95.
+enum class OwnResult { Pass, Fail, Invalid };  // Invalid: no test took place, so the curve is not judged
+OwnResult judgeOwn(bool timeUp, qint64 ranMs, int exitCode, bool crashed, bool errorPrinted, bool leftRunning);
+/// A Prime95 / mprime line that reports a wrong result; its other workers go on after it.
+bool ownErrorIn(const QByteArray &output);
 
 enum class DecisionReason { Unknown, InitialProbe, CoarseDescent, FineDescent, StepDescent, FailedStartRecovery, FinalVerification, Replay };
 /// What to try next: the offsets to apply, then the tests to run in order (stop at the first failure).
@@ -159,7 +176,7 @@ private:
         bool excluded = false; // per-core: left at stock by the user
         int start = 0;         // per-core: first probe; 0 = start one step below stock
         bool up = false;       // per-core: the start failed, climbing towards stock
-        int candidate(int start) const;  // all-core descent
+        int candidate(int start, int stride) const;  // all-core descent
 
         int coreCandidate(int limit, Tuning tuning) const;
     };

@@ -1,6 +1,9 @@
+#include "operationevents.h"
+#include "unlock.h"
 #include "cosearchdialog.h"
 #include "cofirstfailure.h"
 #include "coarchive.h"
+#include "corecovery.h"
 #include "profilediff.h"
 #include "cohistory.h"
 #include <QTabWidget>
@@ -11,6 +14,8 @@
 #include "notify.h"
 #include "curvestate.h"
 #include "privileged.h"
+#include "cpustressbox.h"
+#include "platformprofile.h"
 #include "ryzentab.h"
 #include "scenes.h"
 #include "theme.h"
@@ -18,6 +23,9 @@
 #include <QCoreApplication>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusReply>
 #include <QDialogButtonBox>
 #include <QLineEdit>
 #include <QDir>
@@ -47,14 +55,17 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QSaveFile>
+#include <QXmlStreamWriter>
 #include <QScopeGuard>
 #include <QSignalBlocker>
 #include <QTableWidget>
-#include <QThread>
+#include <QTextBrowser>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <memory>
 #include <algorithm>
+#include <csignal>
+#include <unistd.h>
 
 using namespace cosearch;
 
@@ -148,7 +159,7 @@ static QString observedLabel(const QJsonObject &o) {
 // Frozen archive and active-session snapshots use the same view. No helper, journal or live-state mutation.
 static void showEvidence(QWidget *parent, const QJsonObject &record) {
     auto tr=[](const char *s){return QCoreApplication::translate("CoSearchDialog",s);};
-    QDialog dlg(parent); dlg.setWindowTitle(tr("CCD Evidence and Decision Timeline")); dlg.resize(1050, 660);
+    QDialog dlg(parent); dlg.setObjectName(QStringLiteral("ccdEvidenceTimeline")); dlg.setWindowTitle(tr("CCD Evidence and Decision Timeline")); dlg.resize(1050, 660);
     auto *layout = new QVBoxLayout(&dlg);
     auto *hint = new QLabel(tr("Only identified isolated probes count towards the heatmap. P = pass, F = failure, I = interruption. Blank means no eligible observation, not stock stability. Different boot conditions can affect results."));
     hint->setWordWrap(true); layout->addWidget(hint);
@@ -232,37 +243,11 @@ static void showEvidence(QWidget *parent, const QJsonObject &record) {
 }
 
 static std::optional<QJsonArray> readCrashGuards() {
-    QFile f(crashGuardPath());
-    if (!f.exists()) return QJsonArray{};
-    // A damaged/unreadable guard MUST NOT silently become an empty guard list.
-    if (!f.open(QIODevice::ReadOnly) || f.size() > (1LL << 20)) return std::nullopt;
-    QJsonParseError err;
-    const QJsonDocument d = QJsonDocument::fromJson(f.readAll(), &err);
-    if (err.error != QJsonParseError::NoError || !d.isObject()) return std::nullopt;
-    const QJsonObject j = d.object();
-    if (j.value("version").toInt() != 1 || !j.value("guards").isArray()) return std::nullopt;
-    const QJsonArray guards = j.value("guards").toArray();
-    if (guards.size() > 512) return std::nullopt;
-    for (const QJsonValue &v : guards) {
-        if (!v.isObject()) return std::nullopt;
-        const QJsonObject g = v.toObject();
-        if (g.value("ccd").toInt(-1) < 0 || g.value("slot").toInt(-1) < 0 ||
-            g.value("failed").toInt(1) >= 0 || g.value("failed").toInt(-99) < -50 ||
-            !g.value("cpus").isArray() || g.value("cpus").toArray().isEmpty()) return std::nullopt;
-    }
-    return guards;
+    return corecovery::readCrashGuards(crashGuardPath());
 }
 
-/// The all-core offset that crashed this machine: {"version", "failed", "bios"}, an empty object when none is
-/// recorded; nullopt when the file cannot be read (like the per-core guards: never read as "no crash").
 static std::optional<QJsonObject> readAllCoreGuard() {
-    QFile f(allCoreGuardPath());
-    if (!f.exists()) return QJsonObject{};
-    if (!f.open(QIODevice::ReadOnly) || f.size() > (64LL << 10)) return std::nullopt;
-    const QJsonObject j = QJsonDocument::fromJson(f.readAll()).object();
-    const int failed = j.value("failed").toInt(1);
-    if (j.value("version").toInt() != 1 || !j.value("failed").isDouble() || failed >= 0 || failed < -50) return std::nullopt;
-    return j;
+    return corecovery::readAllCoreGuard(allCoreGuardPath());
 }
 
 // Retain failed candidates across NEW searches too, so "start again" cannot silently
@@ -303,21 +288,18 @@ static bool saveCrashGuard(const Search &s, const Trial &t) {
     }
     fresh << QJsonObject{{"ccd", c.ccd}, {"slot", c.slot}, {"cpus", logical},
                          {"failed", mostConservative}, {"bios", biosVersion()}};
-    QDir().mkpath(stateDir());
-    QSaveFile f(crashGuardPath());
-    if (!f.open(QIODevice::WriteOnly)) return false;
-    const QByteArray data = QJsonDocument(QJsonObject{{"version", 1}, {"guards", fresh}}).toJson();
-    return f.write(data) == data.size() && f.commit();
+    return corecovery::saveGuards(crashGuardPath(), fresh);
 }
 
 /// Recorded crash guards by coreKey(); empty when there are none or the file is unreadable.
 static int coreKey(int ccd, int slot) { return ccd * 1000 + slot; }
 static constexpr int DEFAULT_START = -15;  // per-core Start of a core with no typed / preset value
-static QHash<int, int> crashGuardMap() {
+static QHash<int, int> crashGuardMap(const QJsonArray &guards) {
     QHash<int, int> out;
-    for (const QJsonValue &v : readCrashGuards().value_or(QJsonArray{})) {
+    for (const QJsonValue &v : guards) {
         const QJsonObject o = v.toObject();
-        out.insert(coreKey(o.value("ccd").toInt(), o.value("slot").toInt()), o.value("failed").toInt());
+        const int key = coreKey(o.value("ccd").toInt(), o.value("slot").toInt());
+        out.insert(key, std::max(out.value(key, -50), o.value("failed").toInt()));
     }
     return out;
 }
@@ -387,26 +369,25 @@ static void refreshCoreColors(QTableWidget *table) {
 
 
 CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new Notifier(this)) {
+    connect(&operations::events(), &operations::Events::helperChanged, this, [this] {
+        if (!pendingStockReset_) return;
+        const auto reason = std::exchange(pendingStockReset_, std::nullopt);
+        requestStockReset(*reason);
+    }, Qt::QueuedConnection);
+    connect(this, &QObject::destroyed, &operations::events(), operations::notifyChanged, Qt::QueuedConnection);
     setWindowTitle(tr("Ryzen CO Search Assistant (Experimental)"));
-    resize(1000, 680);
+    // Start with the compact layout before remembering any subsequent resizes.
+    setObjectName(QStringLiteral("coSearchAssistant"));
+    resize(900, 560);
+    const auto syncLock = [this](bool unlocked) {
+        if (!unlocked && operationActive()) cancel();
+        setEnabled(unlocked || cpuLease_);
+    };
+    connect(&unlock::Manager::instance(), &unlock::Manager::changed, this, syncLock);
+    connect(&operations::events(), &operations::Events::changed, this,
+            [this] { setEnabled(unlock::Manager::instance().unlocked() || cpuLease_); });
+    syncLock(unlock::Manager::instance().unlocked());
     auto *v = new QVBoxLayout(this);
-    auto *explainer = new QLabel(tr(
-        "Finds negative Curve Optimizer offsets with FFT / integer workload and boost/idle transitions. "
-        "All-core runs 60-second cycles (40 s steady + 20 s transitions) to find one "
-        "offset for every core, from its Start. Per-core tests one core at a time (the others at stock) from that "
-        "core's Start (typed in the table, or taken from a saved preset), going more negative by your step; the "
-        "first failure ends that core and keeps its last passing value, and nothing as negative as the failed "
-        "value is tried on it again. If a core's Start fails, it climbs back towards stock by the step. A value "
-        "that crashed the machine is never tried on that core again, in any later search either. Untick a core to "
-        "leave it at stock. The final per-core set is then verified for 20 minutes with the whole curve applied, "
-        "single-core loads alternating with all-core loads up to the power limit. "
-        "The curve is reset to stock when the search ends; the result is saved as a Ryzen Curve profile, not applied. "
-        "Passing is NOT proof of long-term stability. A hard freeze may still require rebooting: the search can resume after it."));
-    explainer->setWordWrap(true);
-    explainer->setObjectName("coExplainer");
-    theme::setLiveSheet(explainer, [] { return theme::banner(theme::INFO, "#coExplainer") + QStringLiteral(" #coExplainer { padding: 6px 10px; }"); });
-    v->addWidget(explainer);
-
     auto *form = new QFormLayout;
     auto *row1 = new QHBoxLayout;
     mode_ = new QComboBox;
@@ -418,12 +399,12 @@ CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new
     level_->addItem(tr("Medium"), name(Level::Medium));
     level_->addItem(tr("Long"), name(Level::Long));
     level_->setToolTip(tr("Per-core: 24-second probes (12 s steady + all 10 boost/idle patterns), then a "
-                          "20-minute verification of the whole set at every level.\n"
+                          "30-minute verification of the whole set at every level.\n"
                           "Fast: 1 probe cycle. Medium: 2 probe cycles. Long: 3 probe cycles.\n"
                           "All-core trials use full 60-second cycles; its confirmation is 1 / 2 / 3 cycles per core "
                           "and 1 / 2 / 5 all-core cycles."));
     limit_ = new QSpinBox;
-    limit_->setRange(-50, -5);
+    limit_->setRange(ryzen::coFloor(), -5);
     limit_->setValue(-30);
     limit_->setToolTip(tr("Most negative offset to try. The CPU's own allowed range (ryzen-curve-optimizer-helper) still applies."));
     row1->addWidget(mode_);
@@ -432,13 +413,49 @@ CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new
     row1->addWidget(new QLabel(tr("Limit:")));
     row1->addWidget(limit_);
     allStart_ = new QSpinBox;
-    allStart_->setRange(-50, -1);
+    allStart_->setRange(ryzen::coFloor(), -1);
     allStart_->setValue(-5);
-    allStart_->setToolTip(tr("All-core: the first offset tried; then steps of 5, and steps of 1 after a failure. "
+    allStart_->setToolTip(tr("All-core starts here. Enable Refine by 1 to choose the initial step. "
                              "Per-core uses each core's own Start in the table instead."));
     row1->addWidget(new QLabel(tr("All-core start:")));
     row1->addWidget(allStart_);
     row1->addStretch();
+    auto *readme = new QPushButton(QStringLiteral("README"));
+    readme->setAutoDefault(false);
+    readme->setToolTip(tr("Read how CO Search works"));
+    connect(readme, &QPushButton::clicked, this, [this] {
+        if (auto *existing = findChild<QDialog *>(QStringLiteral("coSearchReadme"), Qt::FindDirectChildrenOnly)) {
+            existing->showNormal();
+            existing->raise();
+            existing->activateWindow();
+            return;
+        }
+        auto *dialog = new QDialog(this);
+        dialog->setObjectName(QStringLiteral("coSearchReadme"));
+        dialog->setWindowTitle(tr("CO Search README"));
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->resize(620, 380);
+        auto *layout = new QVBoxLayout(dialog);
+        auto *text = new QTextBrowser;
+        text->setPlainText(tr(
+            "Finds negative Curve Optimizer offsets with FFT / integer workload and boost/idle transitions. "
+            "All-core runs 60-second cycles (40 s steady + 20 s transitions) to find one "
+            "offset for every core, from its Start. Per-core tests one core at a time (the others at stock) from that "
+            "core's Start (typed in the table, or taken from a saved preset), going more negative by your step; the "
+            "first failure ends that core and keeps its last passing value, and nothing as negative as the failed "
+            "value is tried on it again. If a core's Start fails, it climbs back towards stock by the step. A value "
+            "that crashed the machine is never tried on that core again, in any later search either. Untick a core to "
+            "leave it at stock. The final per-core set is then verified for 30 minutes with the whole curve applied, "
+            "single-core loads alternating with all-core loads up to the power limit, and one thread hopping from core to core. "
+            "The curve is reset to stock when the search ends; the result is saved as a Ryzen Curve profile, not applied. "
+            "Passing is NOT proof of long-term stability. A hard freeze may still require rebooting: the search can resume after it."));
+        layout->addWidget(text, 1);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+        connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+        dialog->show();
+    });
+    row1->addWidget(readme);
     form->addRow(tr("Search:"), row1);
     auto *tuningRow = new QHBoxLayout;
     preset_ = new QComboBox;
@@ -457,9 +474,30 @@ CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new
     tuningRow->addWidget(preset_, 1);
     tuningRow->addWidget(new QLabel(tr("Step:")));
     tuningRow->addWidget(step_);
+    refine_ = new QCheckBox(tr("Refine by 1"));
+    refine_->setToolTip(tr("All-core uses the selected step until a failure, then probes individual points inside the safe bracket. Off keeps the original five-point walk."));
+    continuous_ = new QCheckBox(tr("Repeat confirmation until unchecked (500 ms between loads)"));
+    continuous_->setToolTip(tr("Choose before starting: it needs a stock measurement first. Uncheck to finish after the current round. Stop cancels and resets the curve."));
+    tuningRow->addWidget(refine_);
     tuningRow->addWidget(applyTuning_);
     tuningRow->addStretch();
-    form->addRow(tr("Per-core controls:"), tuningRow);
+    form->addRow(tr("Search controls:"), tuningRow);
+    form->addRow(tr("Stability:"), continuous_);
+    auto *ownRow = new QHBoxLayout;
+    ownCommand_ = new QLineEdit;
+    ownCommand_->setMaxLength(1024);
+    ownCommand_->setPlaceholderText(tr("Optional: your own stress command, for example mprime -t"));
+    ownCommand_->setToolTip(tr("Runs as you, never as root, at the end of every verification round with the whole curve applied. It passes when it\n"
+                               "is still running after this time (Ryzen Curve Optimizer then ends it) or exits with code 0. Another exit code, a crash\n"
+                               "or a Prime95 error message is a failure: every undervolted core backs off by 1. No shell is used; for shell\n"
+                               "syntax or a working folder write sh -c \"cd ~/folder && ./program\"."));
+    ownMinutes_ = new QSpinBox;
+    ownMinutes_->setRange(1, 240);
+    ownMinutes_->setValue(10);
+    ownMinutes_->setSuffix(tr(" min"));
+    ownRow->addWidget(ownCommand_, 1);
+    ownRow->addWidget(ownMinutes_);
+    form->addRow(tr("Own test:"), ownRow);
     auto *row2 = new QHBoxLayout;
     scene_ = new QComboBox;
     scene_->setToolTip(tr("Scene applied for the search: set it to the power level you will use every day, since the\n"
@@ -486,7 +524,7 @@ CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new
     loadResult_ = new QPushButton(tr("Use result as Start"));
     loadResult_->setToolTip(tr("Copy the Result column into the Start column (per-core), to continue from it in the next search."));
     verifyBtn_ = new QPushButton(tr("Verify a profile…"));
-    verifyBtn_->setToolTip(tr("Run only the 20-minute verification (per-core profile) or the confirmation (all-core) on a saved "
+    verifyBtn_->setToolTip(tr("Run only the 30-minute verification (per-core profile) or the confirmation (all-core) on a saved "
                               "Ryzen Curve profile, without searching: after a BIOS update, or when the weather got warmer. "
                               "A failing core backs off as in a search; the result is saved as a new profile."));
     guardsBtn_ = new QPushButton(tr("Crash guards…"));
@@ -497,6 +535,9 @@ CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new
     stop_ = new QPushButton(tr("Stop and reset"));
     stop_->setObjectName("btnDanger");
     stop_->setEnabled(false);
+    resume_ = new QPushButton(tr("Resume benchmark"));
+    resume_->hide();
+    connect(resume_, &QPushButton::clicked, this, &CoSearchDialog::resumeMeasurement);
     auto *mapToggle = new QPushButton(tr("CCD overview"));
     mapToggle->setCheckable(true);
     auto *mapHost = new QWidget;
@@ -520,6 +561,7 @@ CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new
     auto *actions = new QHBoxLayout;
     actions->addStretch();
     actions->addWidget(go_);
+    actions->addWidget(resume_);
     actions->addWidget(stop_);
     v->addLayout(actions);
     status_ = new QLabel(tr("Not started. The current CPU curve must be stock."));
@@ -555,6 +597,10 @@ CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new
     v->addWidget(split, 1);
 
     loadSettings();
+    connect(refine_, &QCheckBox::toggled, this, &CoSearchDialog::updateEstimate);
+    connect(continuous_, &QCheckBox::toggled, this, &CoSearchDialog::updateEstimate);
+    connect(ownCommand_, &QLineEdit::textChanged, this, &CoSearchDialog::updateEstimate);
+    connect(ownMinutes_, &QSpinBox::valueChanged, this, &CoSearchDialog::updateEstimate);
     for (QComboBox *c : {mode_, level_}) connect(c, &QComboBox::currentIndexChanged, this, &CoSearchDialog::updateEstimate);
     for (QSpinBox *spin : {limit_, allStart_, step_})
         connect(spin, &QSpinBox::valueChanged, this, &CoSearchDialog::updateEstimate);
@@ -579,17 +625,18 @@ CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new
     guard_->setInterval(1000);
     connect(guard_, &QTimer::timeout, this, [this] {
         if (running_) updateEstimate();  // elapsed / left
-        if (!running_ || resetting_ || sceneApplying_) return;
-        if (scenes::onAc() == std::optional<bool>(false)) {
-            note(tr("Charger disconnected; stopping the search and resetting the curve."), theme::WARN); cancel(); return;
-        }
+        if (resetting_ || (!running_ && !finalizing_)) return;
+        if (running_ && stopIfSuspended()) return;
+        updateMeasurementPause();
+        if (sceneApplying_ || !running_ || pausedMeasurement_) return;
         if (scenes::gameSessions() > 0 || scenes::activeScene() != startScene_) {
             note(tr("Scene or game tuning ownership changed; cancelling search."), theme::WARN); cancel(); return;
         }
-        if (!applying_ && trial_ && curvestate::current("cpu") != expectedCurve_) {
+        if (!applying_ && (trial_ || confirmPassed_) && curvestate::record("cpu") != expectedCurveRecord_) {
             note(tr("CPU curve was changed externally during this trial; cancelling."), theme::WARN); cancel(); return;
         }
-        if (test_ && test_->state() != QProcess::NotRunning && QDateTime::currentSecsSinceEpoch() > testDeadline_) {
+        if (test_ && test_->state() != QProcess::NotRunning
+            && sysinfo::presentationClock().count() >= testDeadlineBootMs_) {
             note(tr("CPU test exceeded safety timeout; terminating."), theme::WARN); cancel();
         }
     });
@@ -621,50 +668,14 @@ static QHash<QString, QString> mceCounters() {
     return out;
 }
 
-/// Blocking stock reset, for when the dialog is destroyed mid-search (application quit): the
-/// asynchronous privileged::run could not report back any more.
-static bool blockingReset() {
-    QString pkexec;
-    for (const char *c : {"/usr/bin/pkexec", "/bin/pkexec"})
-        if (QFileInfo(QString::fromLatin1(c)).isFile()) { pkexec = QString::fromLatin1(c); break; }
-    if (pkexec.isEmpty()) return false;
-    QProcess p;
-    p.start(pkexec, {privileged::helperPath("ryzen-curve-optimizer-helper")});
-    if (!p.waitForStarted(3000)) return false;
-    p.write(QJsonDocument(QJsonObject{{"op", "reset"}}).toJson(QJsonDocument::Compact) + '\n');
-    p.closeWriteChannel();
-    if (!p.waitForFinished(15000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return false;
-    const QByteArray out = p.readAllStandardOutput().trimmed();
-    return QJsonDocument::fromJson(out.mid(out.lastIndexOf('\n') + 1)).object().value("ok").toBool();
-}
-
-CoSearchDialog::~CoSearchDialog() {
-    if (perfTest_) {  // a throughput run (with the curve, or the stock run after it): its handler must not run now
-        perfTest_->disconnect(this);
-        perfTest_->kill();
-        perfTest_->waitForFinished(2000);
+bool CoSearchDialog::prepareForShutdown() {
+    // The event loop stays alive so the current helper can exit and the
+    // normal, lease-protected reset can report its result.
+    if (!quitting_) {
+        quitting_ = true;
+        if (operationActive()) cancel();
     }
-    if (!running_ || resetting_) return;  // idle, or the asynchronous reset is already on its way
-    guard_->stop();
-    if (test_) {
-        test_->disconnect(this);
-        test_->kill();
-        test_->waitForFinished(2000);
-    }
-    const bool inFlight = applying_;
-    bool ok = blockingReset();
-    // An SMU write still in flight may land after that reset (ryzen-curve-optimizer-helper serialises on its lock):
-    // reset once more after it has had time to finish.
-    if (inFlight) { QThread::msleep(1500); ok = blockingReset() && ok; }
-    // A quit is not a crash: with the curve confirmed at stock, the trial in flight is marked as cut short
-    // (still pending, so a reboot before the next start cannot hide it) and a resume runs it again.
-    // Between two trials (trial_ empty) the in-memory state is already resolved: store it as such.
-    if (ok && search_) {
-        cleanExit_ = trial_.has_value();
-        writeJournal();
-    }
-    quitting_ = true;
-    done(ok, tr("Application closed during search"));
+    return !operationActive();
 }
 
 void CoSearchDialog::reject() {
@@ -688,18 +699,27 @@ void CoSearchDialog::note(const QString &s, const char *tone) {
 }
 
 Tuning CoSearchDialog::tuning() const {
-    return {allStart_->value(), step_->value()};
+    return {allStart_->value(), step_->value(), refine_->isChecked()};
+}
+
+int CoSearchDialog::ownTestMinutes() const {
+    return ownTest(ownCommand_->text(), ownMinutes_->value()) ? ownMinutes_->value() : 0;
 }
 
 void CoSearchDialog::updateEstimate() {
     const auto mode = Mode(mode_->currentData().toInt());
     const bool perCore = mode == Mode::PerCore;
-    step_->setEnabled(perCore && !finalizing_);
+    refine_->setEnabled((perCore || !running_) && !finalizing_);
+    step_->setEnabled((perCore || (!running_ && refine_->isChecked())) && !finalizing_);
     preset_->setEnabled(perCore && !running_ && !finalizing_);
     allStart_->setEnabled(!perCore && !running_ && !finalizing_);
+    ownCommand_->setEnabled(!running_ && !finalizing_);  // checked once, at the start
+    ownMinutes_->setEnabled(!running_ && !finalizing_);
+    // Checked during a search without the stock measurement, it would end the search at its verification.
+    continuous_->setEnabled(!running_ || continuous_->isChecked() || !initialStock_.isEmpty());
     // The previous CPU curve may still be applied between finishTrial() and step().
     // Do not replace its pending journal with a non-pending snapshot in that gap.
-    applyTuning_->setEnabled(perCore && running_ && !resetting_ && !abort_ &&
+    applyTuning_->setEnabled(perCore && running_ && !resetting_ && !abort_ && !pausedMeasurement_ &&
                              search_.has_value() && search_->perCoreSearching() && trial_.has_value());
     coreProgress_->setVisible(running_ && search_ && search_->mode() == Mode::PerCore);
     if (running_ && search_) {
@@ -714,8 +734,16 @@ void CoSearchDialog::updateEstimate() {
         coreProgress_->setRange(0, std::max(1, total));
         coreProgress_->setValue(done);
         const qint64 elapsed = searchElapsed_.isValid() ? searchElapsed_.elapsed() / 1000 : 0;
-        const QString progress = tr("Trial %1 · %2 / %3 cores done · %4 h %5 min elapsed")
+        QString progress = tr("Trial %1 · %2 / %3 cores done · %4 h %5 min elapsed")
             .arg(trialNo_).arg(done).arg(total).arg(elapsed / 3600).arg((elapsed / 60) % 60);
+        if (cleanTime_.isValid()) {
+            const qint64 clean = cleanTime_.elapsed() / 60000;
+            progress += QStringLiteral(" · ") + tr("error-free for %1 h %2 min").arg(clean / 60).arg(clean % 60);
+        }
+        if (pausedMeasurement_) {
+            estimate_->setText(progress + QStringLiteral("\n") + tr("Benchmark paused."));
+            return;
+        }
         if (resetting_ || abort_ || sceneApplying_ || applying_ || !trial_ || !testElapsed_.isValid() ||
             testIndex_ < 0 || testIndex_ >= trial_->tests.size()) {
             estimate_->setText(progress + QStringLiteral("\n") + tr("Remaining time unknown during preparation, result checks, cancellation or restoration."));
@@ -736,7 +764,9 @@ void CoSearchDialog::updateEstimate() {
             const qint64 futureTests = work.tests + trial_->tests.size() - testIndex_ - 1;
             // 2.5 seconds kernel debounce per trial; unknown helper latency and
             // restoration are excluded rather than invented.
-            return current + work.seconds + (futureTests * overhead + (qint64(work.trials)+1)*2500)/1000;
+            // The search does not know the own test that ends every verification round.
+            const qint64 own = work.trials ? ownTestMinutes() * 60 : 0;
+            return current + work.seconds + own + (futureTests * overhead + (qint64(work.trials)+1)*2500)/1000;
         };
         if (passForecast_) details += QStringLiteral("\n") + tr("If current and later trials pass: %1").arg(duration(projected(*passForecast_)));
         if (failForecast_) details += QStringLiteral("\n") + tr("If current trial fails and later trials pass: %1").arg(duration(projected(*failForecast_)));
@@ -752,7 +782,7 @@ void CoSearchDialog::updateEstimate() {
         ++cores;
         starts << starts_.value(coreKey(c.ccd, c.slot), DEFAULT_START);
     }
-    const int m = Search::estimateMinutes(mode, level, std::max(cores, 1), limit_->value(), tuning(), starts);
+    const int m = Search::estimateMinutes(mode, level, std::max(cores, 1), limit_->value(), tuning(), starts) + ownTestMinutes();
     estimate_->setText(tr("Roughly %1 h %2 min for %3 cores (depends on where the offsets fail).").arg(m / 60).arg(m % 60, 2, 10, QLatin1Char('0')).arg(cores));
 }
 
@@ -770,7 +800,7 @@ void CoSearchDialog::applyTuning() {
     if (!search_->setTuning(tuning())) return;
     if (!writeJournal()) {
         search_->setTuning(previous);
-        step_->setValue(previous.step);
+        step_->setValue(previous.step); refine_->setChecked(previous.refine);
         note(tr("Could not save updated CO steps; previous safe tuning retained."), theme::DANGER);
         return;
     }
@@ -825,7 +855,7 @@ void CoSearchDialog::applyPreset(const QString &name) {
         else if (coall.isDouble()) { v = coall.toInt(); fromAll << id; }
         else fromStock << id;
         if (v > 0) { positive << id; v = 0; }
-        starts_[key] = std::max(v, -50);
+        starts_[key] = std::max(v, ryzen::coFloor());
     }
     note(tr("Preset '%1' loaded into the Start column.").arg(name), theme::OK);
     if (!fromAll.isEmpty()) note(tr("No per-core value, all-core value %1 used: %2").arg(coall.toInt()).arg(fromAll.join(", ")));
@@ -851,12 +881,13 @@ void CoSearchDialog::loadSettings() {
     level_->setCurrentIndex(std::max(0, level_->findData(o.value("level").toString())));
     limit_->setValue(o.value("limit").toInt(limit_->value()));
     allStart_->setValue(o.value("all_core_start").toInt(allStart_->value()));
-    step_->setValue(o.value("step").toInt(step_->value()));
+    step_->setValue(o.value("step").toInt(step_->value())); refine_->setChecked(o.value("refine").toBool());
+    ownCommand_->setText(o.value("own_command").toString()); ownMinutes_->setValue(o.value("own_minutes").toInt(ownMinutes_->value()));
     for (const QJsonValue &v : o.value("excluded").toArray())
         excluded_.insert(coreKey(v.toObject().value("ccd").toInt(), v.toObject().value("slot").toInt()));
     for (const QJsonValue &v : o.value("starts").toArray()) {
         const QJsonObject c = v.toObject();
-        starts_.insert(coreKey(c.value("ccd").toInt(), c.value("slot").toInt()), std::clamp(c.value("value").toInt(), -50, 0));
+        starts_.insert(coreKey(c.value("ccd").toInt(), c.value("slot").toInt()), std::clamp(c.value("value").toInt(), ryzen::coFloor(), 0));
     }
     preset_->setCurrentIndex(std::max(0, preset_->findData(o.value("preset").toString())));
     scene_->setCurrentIndex(std::max(0, scene_->findData(o.value("scene").toString())));
@@ -872,31 +903,28 @@ void CoSearchDialog::saveSettings() const {
     if (!f.open(QIODevice::WriteOnly)) return;
     f.write(QJsonDocument(QJsonObject{{"mode", Mode(mode_->currentData().toInt()) == Mode::PerCore ? "per" : "all"},
                                       {"level", level_->currentData().toString()}, {"limit", limit_->value()},
-                                      {"all_core_start", allStart_->value()}, {"step", step_->value()},
+                                      {"all_core_start", allStart_->value()}, {"step", step_->value()}, {"refine", refine_->isChecked()},
+                                      {"own_command", ownCommand_->text()}, {"own_minutes", ownMinutes_->value()},
                                       {"excluded", excluded}, {"starts", starts}, {"preset", preset_->currentData().toString()},
                                       {"scene", scene_->currentData().toString()}}).toJson());
     f.commit();
 }
 
-bool CoSearchDialog::writeJournal() const {
+bool CoSearchDialog::writeJournal() {
     if (!search_ || bootId_.isEmpty()) return false;
     QDir().mkpath(stateDir());
-    QSaveFile f(journalPath());
-    if (!f.open(QIODevice::WriteOnly)) return false;
     // v3 stores the ALREADY selected candidate and whether it is still pending. On reboot,
     // report(false) updates exactly that candidate. A resolved journal must NOT replay it.
     QJsonObject peaks;
     for (auto it = peakMhz_.cbegin(); it != peakMhz_.cend(); ++it) peaks.insert(QString::number(it.key()), it.value());
     const QByteArray data = QJsonDocument(QJsonObject{{"version", 3}, {"boot", bootId_},
         {"search", search_->save()}, {"pending", trial_.has_value()},
-        {"trial", trial_ ? trialSignature(*trial_) : QJsonObject{}},
+        {"trial", trial_ ? trialSignature_ : QJsonObject{}},
         {"dispatch", trial_ ? trialEvidence_ : QJsonObject{}},
         {"scene", scene_->currentData().toString()}, {"prior_scene", priorScene_},
         {"reboots", hardReboots_}, {"attempts", attempts_}, {"evidence", evidence_}, {"active_cpu", activeCpu_},
         {"peaks", peaks}, {"verify_profile", verifiedProfile_}, {"clean_exit", cleanExit_}}).toJson(QJsonDocument::Compact);
-    // Never commit a new journal that the existing recovery reader would reject as oversized.
-    if (data.size() > (1LL << 20) || f.write(data) != data.size()) return false;
-    return f.commit();  // QSaveFile: durable commit before a new privileged SMU write
+    return corecovery::commit(journalPath(), journalSnapshot_, data);
 }
 
 bool CoSearchDialog::acAvailable() {
@@ -915,12 +943,18 @@ void CoSearchDialog::probeTools(std::function<void(bool)> then) {
         QMessageBox::warning(this,tr("Search locked"),tr("A CPU curve helper is still running. Wait for it to exit before starting or resuming."));
         then(false); return;
     }
+    if (const auto own = ownTest(ownCommand_->text(), ownMinutes_->value()); own && (geteuid() == 0 || QStandardPaths::findExecutable(own->args.first()).isEmpty())) {
+        QMessageBox::warning(this, tr("Own test"), geteuid() == 0 ? tr("Your own test never runs as root: clear it, or start Ryzen Curve Optimizer as your user.")
+                                                                  : tr("'%1' was not found or cannot be run. Correct or clear your own test.").arg(own->args.first()));
+        then(false); return;
+    }
     testProgram_ = QStandardPaths::findExecutable("ryzen-cpustress");
     if (testProgram_.isEmpty() || !QFileInfo(privileged::helperPath("ryzen-curve-optimizer-helper")).isExecutable()) {
         QMessageBox::warning(this, tr("Missing tools"), tr("Install ryzen-cpustress and ryzen-curve-optimizer-helper first."));
         then(false); return;
     }
     preparing_ = true; probeCancelled_ = false;
+    operations::notifyChanged();
     const bool goWas = go_->isEnabled(), verifyWas = verifyBtn_->isEnabled(), guardsWas = guardsBtn_->isEnabled(), stopWas = stop_->isEnabled();
     go_->setEnabled(false); verifyBtn_->setEnabled(false); guardsBtn_->setEnabled(false); stop_->setEnabled(true);
     note(tr("Checking CPU stress tool capabilities…"));
@@ -940,10 +974,11 @@ void CoSearchDialog::probeTools(std::function<void(bool)> then) {
         const auto doc = QJsonDocument::fromJson(*out);
         const auto loads = doc.object().value("loads").toObject();
         toolProbe_ = nullptr; p->deleteLater(); preparing_ = false;
+        operations::notifyChanged();
         go_->setEnabled(goWas); verifyBtn_->setEnabled(verifyWas); guardsBtn_->setEnabled(guardsWas); stop_->setEnabled(stopWas);
         if (cancelled) { note(tr("CPU stress tool capability check cancelled.")); then(false); return; }
-        if (!exitedOk || *overflow || *timedOut || !doc.isObject() || !loads.value("power").isBool()) {
-            QMessageBox::warning(this,tr("Outdated ryzen-cpustress"),tr("The CPU stress tool did not return valid power-load capabilities. Check that it matches this version."));
+        if (!exitedOk || *overflow || *timedOut || !doc.isObject() || !loads.value("power").isBool() || !loads.value("hop").isBool()) {
+            QMessageBox::warning(this,tr("Outdated ryzen-cpustress"),tr("The CPU stress tool did not return the loads this version needs (power, hop). Check that it matches this Ryzen Curve Optimizer version."));
             then(false); return;
         }
         if (!loads.value("power").toBool()) {
@@ -965,6 +1000,7 @@ void CoSearchDialog::probeTools(std::function<void(bool)> then) {
 void CoSearchDialog::showAttemptHistory() {
     // Snapshot only: opening this inspector cannot change the active candidate or journal.
     auto *dlg = new QDialog(this);
+    dlg->setObjectName(QStringLiteral("coTrialHistory"));
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     dlg->setWindowTitle(tr("CO Search — Trial History"));
     dlg->resize(820, 480);
@@ -1030,7 +1066,7 @@ void CoSearchDialog::showSessionArchive() {
     const QString archivePath = stateDir() + QStringLiteral("/co-search-runs.json");
     auto entries = coarchive::read(archivePath);
     if (!entries) { QMessageBox::warning(this, tr("Session archive"), tr("The archive is unreadable, oversized or incompatible.")); return; }
-    QDialog dlg(this); dlg.setWindowTitle(tr("Session archive")); dlg.resize(850, 540);
+    QDialog dlg(this); dlg.setObjectName(QStringLiteral("coSessionArchive")); dlg.setWindowTitle(tr("Session archive")); dlg.resize(850, 540);
     auto *layout = new QVBoxLayout(&dlg);
     auto *hint = new QLabel(tr("Historical evidence only. A completed search is not proof of long-term stability. Legacy sessions may lack physical topology."));
     hint->setWordWrap(true); layout->addWidget(hint);
@@ -1084,15 +1120,91 @@ void CoSearchDialog::showSessionArchive() {
         if (pick->currentIndex()<0) return;
         const auto record=entries->at(pick->currentData().toInt()).toObject();
         if (QMessageBox::question(&dlg,tr("Session archive"),tr("Historical logs may contain private system details. Export this frozen record?"),QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return;
-        const auto path=QFileDialog::getSaveFileName(&dlg,tr("Export selected session…"),QStringLiteral("co-session-export.json"),QStringLiteral("JSON (*.json)"));
+        QString filter;
+        auto path=QFileDialog::getSaveFileName(&dlg,tr("Export selected session…"),QStringLiteral("co-session-export"),QStringLiteral("JSON (*.json);;Phoronix XML (*.xml);;Markdown (*.md)"),&filter);
         if (path.isEmpty()) return;
+        // The extension selects the format: without a known one, take the chosen file type's.
+        if (!QStringList{"json","xml","md"}.contains(QFileInfo(path).suffix().toLower()))
+            path+=filter.contains("*.xml")?QStringLiteral(".xml"):filter.contains("*.md")?QStringLiteral(".md"):QStringLiteral(".json");
         // Never let an export overwrite recovery state (including aliases or links).
         const auto target=QFileInfo(path); const auto state=QFileInfo(stateDir()).canonicalFilePath();
         const auto parent=QFileInfo(target.absolutePath()).canonicalFilePath();
         if (state.isEmpty() || parent.isEmpty() || parent==state || parent.startsWith(state+QLatin1Char('/')) || target.isSymLink() || target.exists()) {
             QMessageBox::warning(&dlg,tr("Session archive"),tr("Choose a new export file outside Ryzen Curve Optimizer state.")); return;
         }
-        const auto bytes=coarchive::encode(QJsonArray{record}); QFile out(path);
+        QByteArray bytes;
+        if (path.endsWith(".md",Qt::CaseInsensitive)) {
+            // Export fixed labels and numeric fields only. Do not render archive text as markup.
+            QString md=QStringLiteral("# Ryzen Curve Optimizer CO Search\n\n");
+            md+=tr("Unexpected reboots: %1").arg(record.value("reboots").toInt());
+            md+=QStringLiteral("\n\n")+tr("Verification passed: %1").arg(record.value("verification_passed").toBool()?tr("Yes"):tr("No"));
+            md+=QStringLiteral("\n\n")+tr("Stock reset confirmed: %1").arg(record.value("reset_ok").toBool()?tr("Yes"):tr("No"));
+            md+=QStringLiteral("\n\n| # | Core index | CO | Planned seconds | Result |\n|---:|---:|---:|---:|---|\n");
+            int number=0;
+            for (const auto &v:record.value("attempts").toArray()) {
+                const auto a=v.toObject();
+                auto cell=[&](const char *key) {
+                    return a.value(key).isDouble()?QString::number(a.value(key).toInt()):QStringLiteral("—");
+                };
+                const auto result=a.value("observed_result").toString();
+                const QString status=result=="interrupted"?tr("Interrupted"):
+                    !a.value("pass").isBool()?tr("Unknown"):a.value("pass").toBool()?tr("Pass"):tr("Fail");
+                md+=QStringLiteral("| %1 | %2 | %3 | %4 | %5 |\n")
+                    .arg(++number).arg(cell("core"),cell("value"),cell("planned_seconds"),status);
+            }
+            bytes=md.toUtf8();
+        } else if (path.endsWith(".xml", Qt::CaseInsensitive)) {
+            QXmlStreamWriter xml(&bytes);
+            xml.setAutoFormatting(true);
+            xml.writeStartDocument();
+            xml.writeStartElement("PhoronixTestSuite");
+            xml.writeStartElement("Generated");
+            xml.writeTextElement("Title", "Ryzen Curve Optimizer CO Search");
+            xml.writeTextElement("Description", record.value("id").toString());
+            xml.writeEndElement();
+            xml.writeStartElement("System");
+            xml.writeTextElement("Identifier", record.value("id").toString());
+            xml.writeTextElement("Hardware", record.value("cpu_model").toString());
+            xml.writeTextElement("Software", record.value("bios").toString());
+            xml.writeEndElement();
+            xml.writeStartElement("Result");
+            xml.writeTextElement("Identifier","local/ryzen-curve-optimizer-co-1.0.0");
+            xml.writeTextElement("Title","CO search attempts");
+            xml.writeTextElement("Scale","Attempts");
+            xml.writeTextElement("DisplayFormat","BAR_GRAPH");
+            xml.writeStartElement("Data");
+            xml.writeStartElement("Entry");
+            xml.writeTextElement("Identifier",record.value("id").toString());
+            xml.writeTextElement("Value",QString::number(record.value("attempts").toArray().size()));
+            xml.writeEndElement(); xml.writeEndElement(); xml.writeEndElement();
+            auto metric=[&](const QString &title,const QString &scale,int value) {
+                xml.writeStartElement("Result");
+                xml.writeTextElement("Identifier","local/ryzen-curve-optimizer-co-1.0.0");
+                xml.writeTextElement("Title",title);
+                xml.writeTextElement("Scale",scale);
+                xml.writeTextElement("DisplayFormat","BAR_GRAPH");
+                xml.writeStartElement("Data");
+                xml.writeStartElement("Entry");
+                xml.writeTextElement("Identifier",record.value("id").toString());
+                xml.writeTextElement("Value",QString::number(value));
+                xml.writeEndElement(); xml.writeEndElement(); xml.writeEndElement();
+            };
+            metric("Unexpected reboots","Reboots",record.value("reboots").toInt());
+            metric("Verification passed","Boolean",int(record.value("verification_passed").toBool()));
+            if (record.value("verification_passed").toBool() && record.value("reset_ok").toBool())
+                for (const auto &v:record.value("topology").toArray()) {
+                    const auto core=v.toObject();
+                    if (!core.value("excluded").toBool() && core.value("value").isDouble())
+                        metric(QStringLiteral("CCD %1 slot %2").arg(core.value("ccd").toInt()).arg(core.value("slot").toInt()),
+                               "CO points",core.value("value").toInt());
+                }
+            const auto stock=record.value("initial_stock_chunks").toObject();
+            for (auto it=stock.constBegin();it!=stock.constEnd();++it)
+                metric(QStringLiteral("Stock CPU %1").arg(it.key()),"Chunks per 5 s",it.value().toInt());
+            xml.writeEndDocument();
+            if (xml.hasError()) { QMessageBox::warning(&dlg,tr("Session archive"),tr("XML export failed.")); return; }
+        } else bytes=coarchive::encode(QJsonArray{record});
+        QFile out(path);
         if (!out.open(QIODevice::WriteOnly|QIODevice::NewOnly) || !out.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner) || out.write(bytes)!=bytes.size() || !out.flush())
             QMessageBox::warning(&dlg,tr("Session archive"),tr("Could not export session."));
     });
@@ -1108,7 +1220,7 @@ void CoSearchDialog::showSessionArchive() {
     connect(compareBtn,&QPushButton::clicked,&dlg,[&] {
         if (pick->currentIndex()<0 || entries->size()<2) return;
         const auto a=entries->at(pick->currentData().toInt()).toObject();
-        QDialog comparison(&dlg); comparison.setWindowTitle(tr("Compare sessions…")); comparison.resize(680,480);
+        QDialog comparison(&dlg); comparison.setObjectName(QStringLiteral("coSessionComparison")); comparison.setWindowTitle(tr("Compare sessions…")); comparison.resize(680,480);
         auto *v=new QVBoxLayout(&comparison); auto *other=new QComboBox; v->addWidget(other);
         for(int i=0;i<pick->count();++i) if(i!=pick->currentIndex()) other->addItem(pick->itemText(i),pick->itemData(i));
         auto *output=new QPlainTextEdit; output->setReadOnly(true); v->addWidget(output,1);
@@ -1129,7 +1241,7 @@ void CoSearchDialog::refreshTable() {
     const bool perCore = search_ ? search_->mode() == Mode::PerCore : Mode(mode_->currentData().toInt()) == Mode::PerCore;
     // The ticks are the selection for the NEXT search, editable whenever no search is running.
     const bool pickable = !running_ && Mode(mode_->currentData().toInt()) == Mode::PerCore;
-    const QHash<int, int> guards = search_ ? QHash<int, int>{} : crashGuardMap();
+    const QHash<int, int> guards = search_ ? QHash<int, int>{} : crashGuardMap(readCrashGuards().value_or(QJsonArray{}));
     QList<int> ranks;
     for (const Core &c : cores) ranks << c.rank;
     const QList<int> anomalies = search_ && perCore && search_->finished() ? coinsights::rankAnomalies(ranks, v) : QList<int>{};
@@ -1150,7 +1262,7 @@ void CoSearchDialog::refreshTable() {
             const bool isolated = trial_ && search_->perCoreSearching();
             if (st.excluded) { status = tr("excluded (stock)"); tone = theme::MUTED; excluded = true; }
             else if (isolated && trial_->perCore.value(i) != 0) { status = tr("testing %1").arg(trial_->perCore[i]); tone = theme::ACCENT; testing = true; }
-            else if (trial_ && !isolated && !trial_->perCore.isEmpty()) { status = tr("20-minute verification"); tone = theme::PURPLE; }
+            else if (trial_ && !isolated && !trial_->perCore.isEmpty()) { status = tr("30-minute verification"); tone = theme::PURPLE; }
             else if (st.done && st.failed) { status = tr("done: %1 passed, %2 failed").arg(st.pass).arg(*st.failed); tone = theme::OK; done = true; }
             else if (st.done) { status = tr("done: %1").arg(st.pass); tone = theme::OK; done = true; }
             else if (st.failed && st.pass == 0) { status = tr("start failed, climbing; never %1 or below").arg(*st.failed); tone = theme::WARN; }
@@ -1201,7 +1313,7 @@ void CoSearchDialog::refreshTable() {
         table_->removeCellWidget(i, 1);
         if (pickable) {
             auto *spin = new QSpinBox;
-            spin->setRange(-50, 0);
+            spin->setRange(ryzen::coFloor(), 0);
             spin->setValue(starts_.value(key, DEFAULT_START));
             connect(spin, &QSpinBox::valueChanged, this, [this, key](int value) {
                 starts_[key] = value;
@@ -1254,8 +1366,8 @@ void CoSearchDialog::refreshTable() {
 }
 
 std::optional<ryzen::Layout> CoSearchDialog::preflight(Mode mode) {
-    if (running_ || perfTest_ || preparing_ || recoveryBusy_) return std::nullopt;
-    if (QFileInfo::exists(journalPath())) {
+    if (!unlock::Manager::instance().unlocked() || running_ || perfTest_ || preparing_ || recoveryBusy_) return std::nullopt;
+    if (!corecovery::journalAbsent(journalPath())) {
         // Never overwrite an unresolved crash history with a fresh, unguarded search.
         offerResume();
         return std::nullopt;
@@ -1264,8 +1376,8 @@ std::optional<ryzen::Layout> CoSearchDialog::preflight(Mode mode) {
     if (curvestate::current("cpu") != "stock" || scenes::gameSessions() > 0) {
         QMessageBox::warning(this, tr("Search locked"), tr("Reset the CPU curve to stock and end game sessions before searching. Existing offsets must not be overwritten.")); return std::nullopt;
     }
-    // This helper's retained state is only *recorded* state, never an SMU read-back. Require
-    // a known explicit stock write to avoid silently overwriting a saved CO configuration.
+    // Require a stock record to avoid silently overwriting a saved curve.
+    // On hardware with live readback, this record comes from a verified write.
     QFile coState(QStringLiteral("/run/ryzen-curve-optimizer/co-state.json"));
     const QJsonObject co = coState.open(QIODevice::ReadOnly) && coState.size() < (64LL << 10)
         ? QJsonDocument::fromJson(coState.readAll()).object() : QJsonObject{};
@@ -1275,8 +1387,7 @@ std::optional<ryzen::Layout> CoSearchDialog::preflight(Mode mode) {
         (recorded.size() == 1 && recorded.value("all").isDouble() && recorded.value("all").toInt(1) == 0);
     if (!knownStock) {
         QMessageBox::warning(this, tr("Cannot verify stock state"),
-           tr("Use Ryzen Curve → Reset Curve Optimizer first. The SMU cannot read offsets back; "
-              "the last helper-written state must explicitly be reset/0 before this search.")); return std::nullopt;
+           tr("Use Ryzen Curve → Reset Curve Optimizer first. The helper must record a stock curve before this search.")); return std::nullopt;
     }
     const ryzen::Layout layout = ryzen::detect();
     // Only a per-core search writes by slot; the all-core one does not depend on the mapping.
@@ -1290,11 +1401,12 @@ std::optional<ryzen::Layout> CoSearchDialog::preflight(Mode mode) {
 }
 
 void CoSearchDialog::start() {
-    if (operationActive()) return;
-    if (QFileInfo::exists(journalPath())) { offerResume(); return; }
+    if (!unlock::Manager::instance().unlocked() || operationActive()) return;
+    if (!corecovery::journalAbsent(journalPath())) { offerResume(); return; }
     probeTools([this](bool ok) { if (ok) startPrepared(); });
 }
 void CoSearchDialog::startPrepared() {
+    if (quitting_) return;
     const auto mode = Mode(mode_->currentData().toInt());
     const auto layout = preflight(mode);
     if (!layout) return;
@@ -1306,8 +1418,10 @@ void CoSearchDialog::startPrepared() {
     if (skipped.size() == cores.size()) {
         QMessageBox::warning(this, tr("No cores to test"), tr("Every core is unticked. Tick at least one core to search.")); return;
     }
+    QList<int> firsts;
+    for (const Core &c : cores) if (!skipped.contains(c)) firsts << starts_.value(coreKey(c.ccd, c.slot), DEFAULT_START);
     const int minutes = Search::estimateMinutes(mode, levelFrom(level_->currentData().toString()).value_or(Level::Fast),
-                                                int(cores.size() - skipped.size()), limit_->value(), tuning());
+                                                int(firsts.size()), limit_->value(), tuning(), firsts) + ownTestMinutes();
     if (QMessageBox::warning(this, tr("Risk of a system crash"),
             tr("Undervolting may freeze or reboot the system. No applications can be protected against a hard lockup. "
                "The assistant resets the CPU curve when it can, but it cannot restore unsaved offsets. "
@@ -1315,6 +1429,7 @@ void CoSearchDialog::startPrepared() {
                "This search takes roughly %1 h %2 min. Continue?").arg(minutes / 60).arg(minutes % 60),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
     saveSettings();
+    if (!ryzen::confirmExtreme(this, limit_->value())) return;
     search_.emplace(mode, levelFrom(level_->currentData().toString()).value_or(Level::Fast), limit_->value(), cores, tuning());
     if (!applyCrashGuards(*search_)) {
         search_.reset();
@@ -1360,15 +1475,17 @@ void CoSearchDialog::startPrepared() {
     attempts_ = {};
     trialEvidence_ = {};
     trialNo_ = 0;
+    journalSnapshot_.reset();
     launch();
 }
 
 void CoSearchDialog::verifyProfile() {
-    if (operationActive()) return;
-    if (QFileInfo::exists(journalPath())) { offerResume(); return; }
+    if (!unlock::Manager::instance().unlocked() || operationActive()) return;
+    if (!corecovery::journalAbsent(journalPath())) { offerResume(); return; }
     probeTools([this](bool ok) { if (ok) verifyPrepared(); });
 }
 void CoSearchDialog::verifyPrepared() {
+    if (quitting_) return;
     QStringList profiles;
     for (const QString &f : QDir(ryzen::profilesDir()).entryList({"*.json"}, QDir::Files, QDir::Name)) profiles << f.chopped(5);
     if (profiles.isEmpty()) { QMessageBox::information(this, tr("Verify a profile"), tr("No saved Ryzen Curve profiles.")); return; }
@@ -1413,7 +1530,8 @@ void CoSearchDialog::verifyPrepared() {
     const auto level = levelFrom(level_->currentData().toString()).value_or(Level::Fast);
     // Fail closed like start(): an unreadable guard file must not read as "no crash recorded".
     const auto allGuard = readAllCoreGuard();
-    if (!readCrashGuards() || !allGuard) {
+    const auto perGuards = readCrashGuards();
+    if (!perGuards || !allGuard) {
         QMessageBox::critical(this, tr("CO crash guard corrupted"),
             tr("The recorded unsafe CO offsets cannot be read. Verification is blocked rather than retrying a known crash value."));
         return;
@@ -1422,7 +1540,7 @@ void CoSearchDialog::verifyPrepared() {
     QList<int> v;
     int deepest = 0;
     QStringList clash, shown;
-    const QHash<int, int> guards = crashGuardMap();
+    const QHash<int, int> guards = crashGuardMap(*perGuards);
     const Search order(mode, level, limit_->value(), cores, tuning());
     for (const Core &c : order.cores()) {
         const int key = coreKey(c.ccd, c.slot);
@@ -1442,14 +1560,22 @@ void CoSearchDialog::verifyPrepared() {
         return;
     }
     if (deepest == 0) { QMessageBox::information(this, tr("Verify a profile"), tr("Every core of '%1' is at stock: nothing to verify.").arg(pick)); return; }
+    if (!ryzen::confirmExtreme(this, std::min(limit_->value(), deepest))) return;
     search_.emplace(mode, level, std::min(limit_->value(), deepest), cores, tuning());
     const auto t = search_->startVerification(v) ? search_->inFlight() : std::nullopt;
     if (!t) { search_.reset(); QMessageBox::warning(this, tr("Verify a profile"), tr("The profile's values cannot be verified.")); return; }
     if (QMessageBox::warning(this, tr("Risk of a system crash"),
             tr("Verifying '%1' applies its offsets under load for about %2 min (longer if a core has to back off). "
                "Undervolting may freeze or reboot the system; the curve is reset to stock afterwards. Continue?")
-                .arg(pick).arg((t->seconds() + 59) / 60),
+                .arg(pick).arg((t->seconds() + 59) / 60 + ownTestMinutes())
+                + (d.value("advanced").toObject().isEmpty() ? QString() : QStringLiteral("\n\n")
+                    + tr("Its Curve Shaper, iGPU and PBO / DPTC settings are not applied here and not copied to the new profile.")),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) { search_.reset(); return; }
+    if (readCrashGuards() != perGuards || readAllCoreGuard() != allGuard) {
+        search_.reset();
+        QMessageBox::warning(this, tr("Verify a profile"), tr("Recovery journal or crash guards changed during review. Reopen the preview."));
+        return;
+    }
     saveSettings();
     verifiedProfile_ = pick;
     peakMhz_.clear();
@@ -1458,6 +1584,7 @@ void CoSearchDialog::verifyPrepared() {
     attempts_ = {};
     trialEvidence_ = {};
     trialNo_ = 0;
+    journalSnapshot_.reset();
     launch();
 }
 
@@ -1470,6 +1597,7 @@ void CoSearchDialog::manageCrashGuards() {
     if (guards->isEmpty() && all->isEmpty()) { QMessageBox::information(this, tr("Crash Guards"), tr("No crash guards are recorded.")); return; }
     const int allRow = all->isEmpty() ? -1 : int(guards->size());  // the all-core guard, last
     QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("coCrashGuards"));
     dlg.setWindowTitle(tr("Crash Guards"));
     dlg.resize(560, 360);
     auto *lay = new QVBoxLayout(&dlg);
@@ -1521,6 +1649,10 @@ void CoSearchDialog::manageCrashGuards() {
         if (QMessageBox::warning(&dlg, tr("Remove crash guards"),
                 tr("Remove %1 guard(s)? A later search may then try values that crashed this machine before.").arg(rows.size()),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+        if (readCrashGuards() != guards || readAllCoreGuard() != all) {
+            QMessageBox::warning(&dlg, tr("Crash Guards"), tr("Recovery journal or crash guards changed during review. Reopen the preview."));
+            return;
+        }
         QJsonArray kept;
         QStringList gone;
         for (int i = 0; i < guards->size(); ++i) {
@@ -1529,9 +1661,7 @@ void CoSearchDialog::manageCrashGuards() {
             gone << QStringLiteral("CCD%1/%2 %3").arg(g.value("ccd").toInt()).arg(g.value("slot").toInt()).arg(g.value("failed").toInt());
         }
         if (kept.size() != guards->size()) {
-            QSaveFile f(crashGuardPath());
-            const QByteArray data = QJsonDocument(QJsonObject{{"version", 1}, {"guards", kept}}).toJson();
-            if (!f.open(QIODevice::WriteOnly) || f.write(data) != data.size() || !f.commit()) {
+            if (!corecovery::saveGuards(crashGuardPath(), kept)) {
                 QMessageBox::critical(&dlg, tr("Crash Guards"), tr("Could not write the crash guard file; nothing was removed."));
                 return;
             }
@@ -1552,6 +1682,8 @@ void CoSearchDialog::manageCrashGuards() {
 }
 
 void CoSearchDialog::measureThroughput(std::function<void(const QHash<int, int> &, int)> then) {
+    if (safeModeRequested_ || abort_) { then({}, -1); return; }
+    if (deferMeasurement([this, then] { measureThroughput(then); })) return;
     static constexpr int PERF_SECONDS = 5;
     QStringList cpus;
     for (int i = 0; search_ && i < search_->cores().size(); ++i)
@@ -1561,6 +1693,7 @@ void CoSearchDialog::measureThroughput(std::function<void(const QHash<int, int> 
                            QString::number(PERF_SECONDS), QStringLiteral("--cpus"), cpus.join(',')};
     auto *p = new QProcess(this);
     perfTest_ = p;
+    operations::notifyChanged();
     auto chunks = std::make_shared<QHash<int, int>>();
     auto buf = std::make_shared<QByteArray>();
     auto parse = [p, chunks, buf] {
@@ -1574,11 +1707,16 @@ void CoSearchDialog::measureThroughput(std::function<void(const QHash<int, int> 
         }
     };
     connect(p, &QProcess::readyReadStandardOutput, this, parse);
+    connect(p, &QProcess::started, this, [this, p] {
+        if (pausedMeasurement_ || abort_) p->kill();
+    });
     auto finish = std::make_shared<std::function<void(int)>>([this, p, chunks, then, parse](int code) {
         if (perfTest_ != p) return;
         parse();
         p->deleteLater();
         perfTest_ = nullptr;
+        operations::notifyChanged();
+        if (!abort_ && !safeModeRequested_ && deferMeasurement([this, then] { measureThroughput(then); })) return;
         then(*chunks, code);
     });
     connect(p, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus st) { (*finish)(st == QProcess::NormalExit ? code : -1); });
@@ -1621,9 +1759,103 @@ void CoSearchDialog::compareThroughput(std::function<void()> then) {
     });
 }
 
+void CoSearchDialog::updateMeasurementPause() {
+    if (abort_ || safeModeRequested_) return;
+    // Unknown (no supply nodes, or a transient unreadable read) is not "on battery".
+    const bool onAc = scenes::onAc() != std::optional<bool>(false);
+    const bool profileMatches = sceneApplying_ || measurementProfile_.isEmpty()
+        || pp::currentProfile(pp::primaryHandler()) == measurementProfile_;
+    if (!pausedMeasurement_ && (!onAc || !profileMatches)) {
+        pausedMeasurement_ = true;
+        watch_->stop();
+        stopTest(SIGKILL);
+        if (perfTest_) perfTest_->kill();
+        resume_->show();
+        stop_->setEnabled(true);
+        note(onAc ? tr("The power profile changed. Resume to restore the search profile and repeat the interrupted measurement.")
+                  : tr("Benchmark paused. Reconnect the charger and select Resume benchmark."), theme::WARN);
+    }
+    if (pausedMeasurement_)
+        resume_->setEnabled(onAc && !test_ && !perfTest_ && !applying_ && !sceneApplying_ && !restoringProfile_ && bool(resumeWork_));
+}
+
+bool CoSearchDialog::deferMeasurement(std::function<void()> resume) {
+    updateMeasurementPause();
+    if (!pausedMeasurement_) return false;
+    // Kernel events and MCA counters cover the whole candidate, not just the current test.
+    // A paused candidate must be tested against a fresh baseline before it can be scored.
+    if (running_ && trial_) resumeWork_ = [this] { restartInterruptedTrial(); };
+    else resumeWork_ = std::move(resume);
+    updateMeasurementPause();
+    return true;
+}
+
+void CoSearchDialog::restartInterruptedTrial() {
+    if (!running_ || resetting_ || !trial_ || stopIfSuspended()) return;
+    const auto generation = ++trialGeneration_;
+    scanKernel([this, generation](bool ok, const QJsonArray &events, quint64 last) {
+        if (!currentTrial(generation) || stopIfSuspended()) return;
+        if (deferMeasurement([this] { restartInterruptedTrial(); })) return;
+        if (!ok) { reset(tr("Cannot read classified kernel events; stopping without claiming a clean test.")); return; }
+        for (const auto &event : events) {
+            const auto e = event.toObject();
+            if (e.value("kind").toString() == QLatin1String("thermal")
+                && e.value("level").toString() == QLatin1String("critical")) {
+                reset(tr("Critical platform emergency event: %1").arg(e.value("title").toString()));
+                return;
+            }
+        }
+        kmsgSeq_ = watchSeq_ = std::max(kmsgSeq_, last);
+        mceBefore_ = mceWatch_ = mceCounters();
+        evidence_ = {};
+        activeCpu_ = -1;
+        testIndex_ = 0;
+        outcome_ = Outcome{true, {}};
+        if (!writeJournal()) { reset(tr("Cannot durably save the recovery journal; no test was started.")); return; }
+        runTest();
+    });
+}
+
+void CoSearchDialog::resumeMeasurement() {
+    if (!pausedMeasurement_ || !resume_->isEnabled() || scenes::onAc() == std::optional<bool>(false)) return;
+    if (running_ && stopIfSuspended()) return;
+    const auto continueWork = [this] {
+        if (scenes::onAc() == std::optional<bool>(false)) { updateMeasurementPause(); return; }
+        if (running_ && (scenes::gameSessions() > 0 || scenes::activeScene() != startScene_
+            || ((trial_ || confirmPassed_) && curvestate::record("cpu") != expectedCurveRecord_))) {
+            reset(tr("Scene or CPU curve changed while the benchmark was paused."));
+            return;
+        }
+        pausedMeasurement_ = false;
+        resume_->hide();
+        if (!running_) stop_->setEnabled(false);
+        note(tr("Resuming the benchmark."), theme::INFO);
+        if (auto resume = std::exchange(resumeWork_, {})) resume();
+    };
+    const auto handler = pp::primaryHandler();
+    const auto current = pp::currentProfile(handler);
+    if (measurementProfile_.isEmpty() || current == measurementProfile_) { continueWork(); return; }
+    restoringProfile_ = true;
+    resume_->setEnabled(false);
+    QJsonObject req{{"profile", measurementProfile_}};
+    if (handler) req["handler"] = handler->node;
+    privileged::runUntilExit(privileged::helperPath("legion-profile-helper"), req, this,
+        [this, continueWork, handler](const privileged::Result &r) {
+            restoringProfile_ = false;
+            if (abort_ || safeModeRequested_) { cancel(); return; }
+            if (!r.ok() || pp::currentProfile(handler) != measurementProfile_) {
+                note(tr("The search power profile could not be restored. The benchmark is still paused."), theme::WARN);
+                updateMeasurementPause();
+                return;
+            }
+            continueWork();
+        }, 120000, {}, cpuLease_);
+}
+
 void CoSearchDialog::beginRecovery() {
     Q_ASSERT(!recoveryBusy_);
     recoveryBusy_ = true;
+    operations::notifyChanged();
     recoveryCancelled_ = false;
     recoveryGoWas_ = go_->isEnabled(); recoveryVerifyWas_ = verifyBtn_->isEnabled();
     recoveryGuardsWas_ = guardsBtn_->isEnabled(); recoveryStopWas_ = stop_->isEnabled();
@@ -1632,47 +1864,42 @@ void CoSearchDialog::beginRecovery() {
 void CoSearchDialog::endRecovery() {
     if (!recoveryBusy_) return;
     recoveryBusy_ = false;
+    operations::notifyChanged();
     go_->setEnabled(recoveryGoWas_); verifyBtn_->setEnabled(recoveryVerifyWas_);
     guardsBtn_->setEnabled(recoveryGuardsWas_); stop_->setEnabled(recoveryStopWas_);
     updateResultButtons();
 }
 
 void CoSearchDialog::offerResume() {
-    if (operationActive() || !QFileInfo::exists(journalPath())) return;
+    if (quitting_) return;
+    if (operationActive() || corecovery::journalAbsent(journalPath())) return;
     recoveryCancelled_ = false;
     if (privileged::resourceActive(QStringLiteral("ryzen-curve-optimizer-helper"))) {
         QMessageBox::warning(this,tr("Search locked"),tr("A CPU curve helper is still running. Wait for it to exit before starting or resuming.")); return;
     }
-    QFile f(journalPath());
-    // An unreadable or oversized journal still goes to the "invalid journal" question below, or Start would
-    // return here forever without saying why.
-    const bool readable = f.open(QIODevice::ReadOnly) && f.size() <= (1LL << 20);
-    const QJsonObject j = readable ? QJsonDocument::fromJson(f.readAll()).object() : QJsonObject{};
-    f.close();
-    // The journal's boot is this one: the machine never restarted, so the trial in flight may still be applied
-    // (the application died or was quit while the reset failed). An unreadable boot ID, or a journal whose
-    // boot cannot be read, counts as this boot.
+    const auto reviewed = corecovery::stamp(journalPath());
+    const auto snapshot = corecovery::readJournal(journalPath());
+    if (!reviewed || corecovery::stamp(journalPath()) != reviewed) {
+        QMessageBox::critical(this, tr("Invalid CO search journal"),
+            tr("The interrupted CO Search journal cannot be read (or is larger than 1 MiB).") + "\n" + journalPath());
+        return;
+    }
+    const auto j = snapshot ? QJsonDocument::fromJson(*snapshot).object() : QJsonObject{};
     const QString currentBoot = readBootId();
-    const bool sameBoot = currentBoot.isEmpty() || !readable || j.value("boot").toString() == currentBoot;
-    // A failed removal must be said out loud: otherwise the same question comes back on every open and Start.
-    auto removeJournal = [this]() {
-        QFile rm(journalPath());
-        if (rm.remove() || !rm.exists()) return true;
-        const QFileInfo fi(journalPath()), di(fi.path());
+    const bool sameBoot = corecovery::sameBoot(currentBoot, j);
+    auto removeJournal = [this, snapshot, reviewed]() {
+        if (corecovery::remove(journalPath(), snapshot, reviewed)) return true;
         QMessageBox::critical(this, tr("Cannot remove the CO search journal"),
-            tr("%1 could not be removed: %2.\nFile owner: %3, folder owner: %4.\n\nA file or folder owned by root (for example "
-               "after starting the app with sudo) cannot be removed from here. Remove it in a terminal:\n\nsudo rm '%1'")
-                .arg(fi.filePath(), rm.errorString(), fi.owner(), di.owner()));
+            tr("Recovery journal or crash guards changed during review. Reopen the preview.") + "\n" + journalPath());
         return false;
     };
     // Discarding removes the journal; in this boot only after a confirmed stock reset, so no candidate is left behind.
-    // `unreadable`: the journal holds nothing usable, so after a failed reset it may still be removed on request.
-    auto discard = [this, sameBoot, removeJournal](std::function<void()> after, bool unreadable = false) {
+    auto discard = [this, sameBoot, removeJournal](std::function<void()> after) {
         if (!sameBoot) { if (removeJournal()) after(); return; }
         beginRecovery();
         note(tr("Resetting the CPU curve to stock before discarding the interrupted search…"));
         privileged::runUntilExit(privileged::helperPath("ryzen-curve-optimizer-helper"), QJsonObject{{"op", "reset"}}, this,
-            [this, after, unreadable, removeJournal](const privileged::Result &r) {
+            [this, after, removeJournal](const privileged::Result &r) {
                 const auto release = qScopeGuard([this]{ endRecovery(); });
                 if (recoveryCancelled_) {
                     note(r.ok() ? tr("Recovery cancelled after stock reset; the journal is kept.") :
@@ -1681,19 +1908,13 @@ void CoSearchDialog::offerResume() {
                 }
                 if (!r.ok()) {
                     note(tr("Reset failed: %1. The journal is kept; use Ryzen Curve → Reset, or reboot.").arg(r.message()), theme::DANGER);
-                    if (!unreadable || QMessageBox::warning(this, tr("Reset failed"),
-                            tr("The CPU curve could not be reset to stock: %1\n\nThe journal cannot be read, so keeping it protects "
-                               "nothing and only brings this question back. Remove it anyway? The curve state stays unknown until "
-                               "Ryzen Curve → Reset succeeds or the machine restarts (a restart clears Curve Optimizer offsets).")
-                                .arg(r.message()),
-                            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
-                        return;
+                    return;
                 }
                 if (removeJournal()) after();
             }, 120000, [this] { note(tr("CPU helper timed out; waiting for its actual exit before continuing."), theme::WARN); });
     };
     // A journal that cannot be resumed must still be removable, or every later Start lands here again.
-    auto unusable = [this, sameBoot, discard, readable](const QString &why, bool guarded = false) {
+    auto unusable = [this, sameBoot, discard](const QString &why, bool guarded = false) {
         const auto answer = QMessageBox::warning(this, tr("Invalid CO search journal"),
             why + "\n\n" + (guarded ? tr("It cannot be safely resumed. Discard the old journal?")
                                     : tr("It cannot be safely resumed, and its interrupted value cannot be identified for a crash guard. "
@@ -1701,22 +1922,18 @@ void CoSearchDialog::offerResume() {
                 + (sameBoot ? tr("The CPU curve is reset to stock first: the interrupted value may still be applied in this boot.")
                             : tr("The CPU curve is not changed: the machine has restarted since.")),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (answer == QMessageBox::Yes) discard([this] { note(tr("Invalid CO search journal discarded.")); }, !readable);
+        if (answer == QMessageBox::Yes) discard([this] { note(tr("Invalid CO search journal discarded.")); });
     };
-    if (!readable) {
-        // Say why: the file, its owner and the open error (a root-owned journal is the usual case).
-        const QFileInfo fi(journalPath());
-        const QString cause = fi.size() > (1LL << 20) ? tr("it is %1 bytes").arg(fi.size())
-                                                       : tr("%1; owner %2").arg(f.errorString(), fi.owner());
-        unusable(tr("The interrupted CO Search journal cannot be read (or is larger than 1 MiB).") + "\n" + fi.filePath() + " (" + cause + ")");
+    if (!snapshot) {
+        unusable(tr("The interrupted CO Search journal cannot be read (or is larger than 1 MiB).") + "\n" + journalPath());
         return;
     }
     auto s = Search::load(j.value("search").toObject());
-    if (!s || j.value("version").toInt() != 3) {
+    if (!s || j.value("version").toInt() != 3 || QUuid(j.value("boot").toString()).isNull()) {
         unusable(tr("The interrupted CO Search journal is incompatible or damaged."));
         return;
     }
-    if (currentBoot.isEmpty()) {
+    if (QUuid(currentBoot).isNull()) {
         QMessageBox::warning(this, tr("Boot identity"), tr("Cannot verify boot ID; recovery is blocked."));
         return;
     }
@@ -1734,7 +1951,7 @@ void CoSearchDialog::offerResume() {
         }
     }
     // What ended the trial in flight:
-    //  - the application quit after a confirmed stock reset (clean_exit): nothing failed, the trial runs again;
+    //  - a confirmed stock reset followed quit or suspend (clean_exit): the trial runs again;
     //  - the machine restarted otherwise: a crash, recorded for good (the persistent crash guard);
     //  - the application died while the machine kept running: a failure in this search only (as a wrong
     //    result is), not a crash of the machine, so later searches are not limited by it.
@@ -1763,12 +1980,11 @@ void CoSearchDialog::offerResume() {
     }
     // Crash watcher: what the system logs say about the interrupted trial (coevidence.h). It is collected
     // before the question and used only inside this search, never for the persistent crash guard.
-    auto ask = [this, j, s, interrupted, pending, cleanExit, crashed, currentBoot, discard, topology](const coevidence::Verdict &verdict) mutable {
+    auto ask = [this, j, snapshot, s, interrupted, pending, cleanExit, crashed, currentBoot, discard, topology](const coevidence::Verdict &verdict) mutable {
         endRecovery();
         if (recoveryCancelled_) { note(tr("Recovery cancelled; the journal is kept."), theme::WARN); return; }
-        // No reboot lockout: every crashed candidate is guarded for good, so a resume can never
-        // repeat it and a reboot loop cannot form. Each resume is still the user's decision.
-        const int rebootCount = std::max(0, j.value("reboots").toInt()) + int(crashed);
+        // Repeated unexpected reboots require a new search. Preserve crash guards.
+        const int rebootCount = std::clamp(j.value("reboots").toInt(),0,100000) + int(crashed);
         const QString what = pending ? interrupted->what : tr("the last resolved trial");
         // The final verification has every core undervolted: there the logs may name the culprit. A single-core
         // probe already knows its core (the guard above); evidence there is only reported.
@@ -1779,8 +1995,7 @@ void CoSearchDialog::offerResume() {
         if (!pending)
             text = tr("The search stopped after its previous trial was already resolved. No candidate will be replayed.");
         else if (cleanExit)
-            text = tr("The application was closed during %1, after the CPU curve was reset to stock. Nothing failed: "
-                      "a resume runs this trial again.").arg(what);
+            text = tr("%1 was interrupted. The CPU curve was reset to stock, and resuming will run this trial again.").arg(what);
         else if (crashed && finalStage)
             text = tr("The search was interrupted during %1. Undervolted cores back off by 2 points before it runs again: "
                       "only the core the system logs blame, if they blame one; otherwise every undervolted core.").arg(what);
@@ -1826,15 +2041,20 @@ void CoSearchDialog::offerResume() {
             } else text += "\n\n" + tr("No further candidate in the current search state.");
         } else text += "\n\n" + tr("Next candidate unavailable: crash guard could not be read.");
         if (crashed) text += "\n\n" + tr("System logs: %1").arg(verdict.summary);
+        if (rebootCount>=2) {
+            if (QMessageBox::warning(this,tr("Search recovery paused"),
+                tr("Two unexpected reboots interrupted this search.")+tr("\nDiscard this search and retain the crash exclusions? Cancel keeps the journal."),
+                QMessageBox::Discard|QMessageBox::Cancel,QMessageBox::Cancel)==QMessageBox::Discard
+                && corecovery::readJournal(journalPath())==snapshot) discard([]{});
+            return;
+        }
         const auto answer = QMessageBox::question(this, tr("Resume CO search"),
             text + "\n\n" + tr("Suspected reboots in this search so far: %1.").arg(rebootCount) + "\n\n"
                  + tr("Resume after resetting the CPU curve to stock? No discards this interrupted search (its values so far "
                       "stay in the table and can be saved)."),
             QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::No);
         if (answer != QMessageBox::Cancel) {
-            QFile current(journalPath());
-            if (!current.open(QIODevice::ReadOnly) || current.size() > (1LL << 20)
-                || QJsonDocument::fromJson(current.readAll()).object() != j
+            if (corecovery::readJournal(journalPath()) != snapshot
                 || (answer == QMessageBox::Yes && (!previewValid || readCrashGuards()!=previewGuards || readAllCoreGuard()!=previewAllGuard))) {
                 QMessageBox::warning(this,tr("Resume CO search"),tr("Recovery journal or crash guards changed during review. Reopen the preview.")); return;
             }
@@ -1853,13 +2073,12 @@ void CoSearchDialog::offerResume() {
             });
             return;
         }
-        if (answer != QMessageBox::Yes) return;
-        probeTools([this,j,s,interrupted,pending,cleanExit,crashed,currentBoot,topology,previewGuards,previewAllGuard,failed,rebootCount,what,finalStage,verdict](bool ok) mutable {
+        if (answer != QMessageBox::Yes || !ryzen::confirmExtreme(this, s->limit())) return;
+        probeTools([this,j,snapshot,s,interrupted,pending,cleanExit,crashed,currentBoot,topology,previewGuards,previewAllGuard,failed,rebootCount,what,finalStage,verdict](bool ok) mutable {
         if (!ok) return;
         // Capability probing was asynchronous: the reviewed journal, guards,
         // boot and topology must still be the same before any recovery write.
-        QFile current(journalPath());
-        if (!current.open(QIODevice::ReadOnly) || current.size() > (1LL << 20) || QJsonDocument::fromJson(current.readAll()).object() != j
+        if (corecovery::readJournal(journalPath()) != snapshot
             || readCrashGuards()!=previewGuards || readAllCoreGuard()!=previewAllGuard || readBootId()!=currentBoot
             || topology(s->cores()) != topology(coresOf(ryzen::detect()))) {
             QMessageBox::warning(this,tr("Resume CO search"),tr("Recovery journal or crash guards changed during review. Reopen the preview.")); return;
@@ -1872,7 +2091,7 @@ void CoSearchDialog::offerResume() {
         level_->setCurrentIndex(level_->findData(name(s->level())));
         limit_->setValue(s->limit());
         allStart_->setValue(s->tuning().allCoreStart);
-        step_->setValue(s->tuning().step);
+        step_->setValue(s->tuning().step); refine_->setChecked(s->tuning().refine);
         scene_->setCurrentIndex(std::max(0, scene_->findData(j.value("scene").toString())));
         attempts_ = j.value("attempts").toArray();
         peakMhz_.clear();
@@ -1917,6 +2136,7 @@ void CoSearchDialog::offerResume() {
         search_ = std::move(s);
         trial_.reset();
         bootId_ = currentBoot;
+        journalSnapshot_ = snapshot;
         priorScene_ = j.value("prior_scene").toString();
         // Commit the RECOVERED state before any further SMU write; another abrupt reboot may now
         // safely resume from a state where the failed candidate is already excluded. A trial to run again
@@ -1995,7 +2215,7 @@ void CoSearchDialog::gatherEvidence(const QJsonObject &journal, const Search &se
                         for (const QJsonValue &v : k.json.value("events").toArray()) {
                             const QJsonObject e = v.toObject();
                             if (e.value("kind").toString() != "mce" || e.value("ts_us").toDouble() > 120e6) continue;
-                            if (const auto r = coevidence::fromKernelText(e.value("text").toString(), QStringLiteral("boot-kernel")))
+                            if (const auto r = coevidence::fromEvent(e, QStringLiteral("boot-kernel")))
                                 records << *r;
                         }
                     }
@@ -2009,6 +2229,7 @@ void CoSearchDialog::gatherEvidence(const QJsonObject &journal, const Search &se
 }
 
 void CoSearchDialog::launch() {
+    if (quitting_) return;
     // Confirmation and recovery reset may have taken time. Recheck the
     // recorded stock state, AC and game ownership before starting a trial.
     if (!acAvailable()) { replay_.reset(); return; }
@@ -2016,13 +2237,40 @@ void CoSearchDialog::launch() {
         replay_.reset();
         QMessageBox::warning(this,tr("Search locked"),tr("CPU curve or game tuning ownership changed before launch. No trial was started.")); return;
     }
+    const auto *test = parentWidget() ? parentWidget()->window()->findChild<CpuStressBox *>() : nullptr;
+    if (test && test->operationActive()) {
+        replay_.reset();
+        QMessageBox::warning(this, tr("Search locked"), tr("Wait for the CPU test to finish before starting CO Search.")); return;
+    }
+    bootId_ = readBootId();
+    if (QUuid(bootId_).isNull()) { replay_.reset(); QMessageBox::warning(this, tr("Boot identity"), tr("Cannot verify boot ID.")); return; }
+    auto inhibit = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
+        QStringLiteral("org.freedesktop.login1.Manager"), QStringLiteral("Inhibit"));
+    inhibit << QStringLiteral("sleep:handle-lid-switch") << QStringLiteral("Ryzen Curve Optimizer")
+            << tr("CO Search is measuring CPU stability") << QStringLiteral("block");
+    const QDBusReply<QDBusUnixFileDescriptor> inhibitor = QDBusConnection::systemBus().call(inhibit, QDBus::Block, 2500);
+    if (!inhibitor.isValid() || !inhibitor.value().isValid()) {
+        replay_.reset();
+        QMessageBox::warning(this, tr("Search locked"), tr("The system sleep inhibitor could not be acquired. CO Search was not started."));
+        return;
+    }
+    cpuLease_ = privileged::acquireCoSearchLease(this);
+    if (!cpuLease_) {
+        replay_.reset();
+        QMessageBox::warning(this, tr("Search locked"), tr("A conflicting operation is active. No CO Search trial was started."));
+        return;
+    }
+    sleepInhibitor_ = inhibitor.value();
     ++trialGeneration_;
     running_ = true;
     abort_ = false;
     finished_ = false;
-    bootId_ = readBootId();
-    if (bootId_.isEmpty()) { running_ = false; replay_.reset(); QMessageBox::warning(this, tr("Boot identity"), tr("Cannot verify boot ID.")); return; }
+    safeModeRequested_ = false;
+    measurementProfile_.clear();
+    operations::notifyChanged();
     cleanExit_ = false;
+    suspendInterrupted_ = false;
+    suspendBaselineNs_ = sysinfo::suspendOffsetNs();
     for (QWidget *w : std::initializer_list<QWidget *>{go_, mode_, level_, limit_, scene_, verifyBtn_, guardsBtn_}) w->setEnabled(false);
     stop_->setEnabled(true);
     confirmPassed_ = false;
@@ -2037,20 +2285,22 @@ void CoSearchDialog::launch() {
     priorScene_ = scenes::activeScene();
     guard_->start();
     const auto generation = trialGeneration_;
+    cleanTime_.invalidate();
+    cleanRounds_=0;
+    initialStock_ = QJsonObject();
     auto begin = [this, generation] {
         if (generation != trialGeneration_ || !running_ || resetting_) return;
-        if (abort_ || scenes::onAc() == std::optional<bool>(false) || scenes::gameSessions() > 0) {
+        if (stopIfSuspended()) return;
+        if (abort_ || scenes::gameSessions() > 0) {
             reset(tr("Search cancelled before the first trial")); return;
         }
-        cpuLease_ = privileged::acquireCpuCurveLease(this);
-        if (!cpuLease_) {
-            // Never reset someone else's live CPU operation on a reservation failure.
-            done(false, tr("CPU curve ownership is unavailable; no search trial was started.")); return;
-        }
         startScene_ = scenes::activeScene();
+        measurementProfile_ = pp::currentProfile(pp::primaryHandler()).value_or(QString());
         note(tr("%1 search, %2 level, limit %3. Every tested candidate will be cleared afterward.")
                  .arg(search_->mode() == Mode::AllCore ? tr("All-core") : tr("Per-core"), name(search_->level())).arg(search_->limit()));
-        if (search_->mode() == Mode::PerCore)
+        if (search_->tuning().refine)
+            note(tr("After a coarse failure, test untried offsets one point at a time inside the passing interval."));
+        else if (search_->mode() == Mode::PerCore)
             note(tr("Per-core: step %1. A core's first failure after a pass ends it at its last passing value; a failed "
                     "Start climbs back by the step. You can change the step during the run.").arg(search_->tuning().step));
         // Baseline: only kernel events logged after this point count against a trial.
@@ -2062,7 +2312,15 @@ void CoSearchDialog::launch() {
             if (mceCounters().isEmpty())
                 note(tr("MCA threshold counters are not readable here: corrected errors count only once the kernel logs them "
                         "(its MCE poll can take up to 5 minutes), so a pass is weaker evidence."));
-            step();
+            if (!continuous_->isChecked()) { step(); return; }
+            note(tr("Measuring per-core stock throughput before continuous verification…"));
+            measureThroughput([this,generation](const QHash<int,int> &chunks,int code) {
+                if (generation!=trialGeneration_ || !running_ || resetting_) return;
+                if (abort_ || code || chunks.isEmpty()) {reset(tr("Stock baseline incomplete"));return;}
+                for (auto it=chunks.cbegin();it!=chunks.cend();++it)
+                    initialStock_.insert(QString::number(it.key()),it.value());
+                step();
+            });
         });
     };
     const QString scene = scene_->currentData().toString();
@@ -2072,8 +2330,9 @@ void CoSearchDialog::launch() {
 }
 
 void CoSearchDialog::step() {
-    if (!running_ || resetting_) return;
+    if (!running_ || resetting_ || stopIfSuspended()) return;
     if (abort_) { reset(tr("Cancelled")); return; }
+    if (deferMeasurement([this] { step(); })) return;
     // After a clean exit the trial that was cut short runs again; the snapshot is from after its next().
     const bool replaying = replay_.has_value();
     trial_ = replay_ ? std::exchange(replay_, std::nullopt) : search_->next();
@@ -2087,6 +2346,7 @@ void CoSearchDialog::step() {
         if (!confirmPassed_) { reset(tr("Search finished")); return; }
         note(tr("Measuring single-core throughput with the found curve (clock-stretch check)…"), theme::INFO);
         measureThroughput([this](const QHash<int, int> &chunks, int code) {
+            if (stopIfSuspended()) { reset(tr("Search interrupted by system suspend.")); return; }
             if (abort_) { reset(tr("Cancelled")); return; }
             if (code == 1) {
                 finished_ = false;  // a wrong result with the found curve: not verified
@@ -2096,6 +2356,15 @@ void CoSearchDialog::step() {
             reset(tr("Search finished"));
         });
         return;
+    }
+    trialSignature_ = trialSignature(*trial_);  // a resume compares it with what the search itself would run
+    if (search_->confirming())
+        if (const auto own = ownTest(ownCommand_->text(), ownMinutes_->value())) trial_->tests << *own;
+    if (continuous_->isChecked() && search_->confirming()) {
+        if (initialStock_.isEmpty()) { reset(tr("Restart with continuous verification enabled to record stock throughput.")); return; }
+        trial_->tests.prepend(Test{{QStringLiteral("physical"),QStringLiteral("--load"),QStringLiteral("sse"),
+                                    QStringLiteral("--seconds"),QStringLiteral("15")},15});
+        if (!cleanTime_.isValid()) cleanTime_.start();
     }
     ++trialGeneration_;
     ++trialNo_;
@@ -2107,6 +2376,9 @@ void CoSearchDialog::step() {
     trialEvidence_["event_id"] = QUuid::createUuid().toString(QUuid::WithoutBraces);
     trialEvidence_["selected_ms"] = QDateTime::currentMSecsSinceEpoch();
     if (!writeJournal()) { reset(tr("Cannot durably save the recovery journal; no CO offset was written.")); return; }
+    // INTENTIONAL: CO Search writes trial offsets on its own schedule while the rest of
+    // Ryzen Curve Optimizer stays usable (protected session, d174155). The live curve during a search
+    // is the trial value below, not a saved profile. This is by design, not a stability bug.
     const bool all = trial_->allCore.has_value();
     QJsonObject req;
     if (all) {
@@ -2121,6 +2393,11 @@ void CoSearchDialog::step() {
         req = {{"op", "set_coper_batch"}, {"params", QJsonObject{{"entries", entries}}}};
         expectedCurve_ = QStringLiteral("per-core");
     }
+    if (search_->limit() < ryzen::ExtremeThreshold) {
+        auto params = req.value("params").toObject();
+        params["allow_extreme"] = true;
+        req["params"] = params;
+    }
     note(tr("Trial %1: %2 (about %3 s plus setup). %4").arg(trialNo_).arg(trial_->what).arg(trial_->seconds()).arg(search_->stageText()), theme::INFO);
     note(decisionText(*trial_), theme::INFO);
     mceBefore_ = mceCounters();
@@ -2128,8 +2405,14 @@ void CoSearchDialog::step() {
     privileged::runUntilExit(privileged::helperPath("ryzen-curve-optimizer-helper"), req, this, [this](const privileged::Result &r) {
         applying_ = false;
         if (!running_) return;
+        if (stopIfSuspended()) { reset(tr("Search interrupted by system suspend.")); return; }
         if (!r.ok()) { reset(tr("SMU write rejected: %1").arg(r.message())); return; }
         if (abort_) { reset(tr("Cancelled after in-flight write")); return; }
+        expectedCurveRecord_ = curvestate::record("cpu");
+        if (expectedCurveRecord_.value("state").toString() != expectedCurve_) {
+            reset(tr("The CPU curve journal does not match the benchmark candidate."));
+            return;
+        }
         watchSeq_ = kmsgSeq_;
         mceWatch_ = mceBefore_;
         watch_->start();
@@ -2140,6 +2423,8 @@ void CoSearchDialog::step() {
 }
 
 void CoSearchDialog::runTest() {
+    if (deferMeasurement([this] { runTest(); })) return;
+    if (!watch_->isActive()) watch_->start();
     const Test &t = trial_->tests[testIndex_];
     test_ = new QProcess(this);
     testBuf_.clear();
@@ -2149,11 +2434,17 @@ void CoSearchDialog::runTest() {
     if (testIndex_ == 0) firstFailure_ = {};
     testStart_ = QDateTime::currentSecsSinceEpoch();
     testElapsed_.start();
-    testDeadline_ = testStart_ + t.seconds + 120;  // allow CPU reference calculation and process startup
-    logLine(log_, {}, QStringLiteral("ryzen-cpustress ") + t.args.join(' '), theme::MUTED);
+    // The safety deadline counts suspended time as before, independently of wall clock changes.
+    testDeadlineBootMs_ = sysinfo::presentationClock().count() + (qint64(t.seconds) + 120) * 1000;
+    logLine(log_, {}, (t.own ? QString() : QStringLiteral("ryzen-cpustress ")) + t.args.join(' '), theme::MUTED);
     const auto generation = trialGeneration_;
     const QPointer<QProcess> process(test_);
     auto current = [this, process, generation] { return process && test_ == process.data() && currentTrial(generation); };
+    connect(test_, &QProcess::started, this, [this, current] {
+        if (!current()) return;
+        ownGroup_ = trial_->tests[testIndex_].own ? test_->processId() : 0;
+        if (pausedMeasurement_ || abort_) stopTest(SIGKILL);
+    });
     connect(test_, &QProcess::readyReadStandardOutput, this, [this, current] { if (current()) testOutput(); });
     connect(test_, &QProcess::finished, this, [this, current](int code, QProcess::ExitStatus status) {
         if (current()) testFinished(code, status != QProcess::NormalExit);
@@ -2164,11 +2455,39 @@ void CoSearchDialog::runTest() {
             note(tr("CPU test failed to start."), theme::DANGER); cancel();
         }
     });
-    test_->start(testProgram_, t.args);
+    if (!t.own) { test_->start(testProgram_, t.args); return; }
+    ownTimeUp_ = ownError_ = false;
+    status_->setText(tr("Trial %1: your own test, %2 min").arg(trialNo_).arg(t.seconds / 60));
+    test_->setProcessChannelMode(QProcess::MergedChannels);
+    test_->setStandardInputFile(QProcess::nullDevice());
+    test_->setChildProcessModifier([] { ::setsid(); });  // its own process group, so its children end with it
+    QTimer::singleShot(t.seconds * 1000, test_, [this, current] {
+        if (!current()) return;
+        ownTimeUp_ = true;
+        stopTest(SIGTERM);
+        QTimer::singleShot(5000, test_, [this, current] { if (current()) stopTest(SIGKILL); });
+    });
+    test_->start(t.args.first(), t.args.mid(1));
+}
+
+void CoSearchDialog::stopTest(int signal) {
+    if (!test_ || test_->state() == QProcess::NotRunning) return;
+    if (ownGroup_ > 0) ::kill(-pid_t(ownGroup_), signal);
+    else if (signal == SIGKILL) test_->kill();
+    else test_->terminate();
 }
 
 void CoSearchDialog::testOutput() {
     testBuf_ += test_->readAllStandardOutput();
+    if (trial_->tests[testIndex_].own) {
+        if (!ownError_ && ownErrorIn(testBuf_)) {
+            ownError_ = true;
+            note(tr("Your own test reported a wrong result."), theme::DANGER);
+            stopTest(SIGKILL);
+        }
+        testBuf_ = testBuf_.right(64);  // enough to find a message split between two reads
+        return;
+    }
     int nl;
     while ((nl = testBuf_.indexOf('\n')) >= 0) {
         const QJsonObject o = QJsonDocument::fromJson(testBuf_.left(nl)).object();
@@ -2193,7 +2512,7 @@ void CoSearchDialog::testOutput() {
                 logLine(log_, {}, tr("          wrong result on CPU %1").arg(o.value("cpu").toInt()).trimmed(), theme::DANGER);
             }
         }
-        else if (ev == "phase") {
+        else if (ev == "phase" && !pausedMeasurement_) {
             lastPhaseEv_ = o;
             const QJsonValue mhz = o.value("mhz_max");
             if (mhz.isDouble() && search_->perCoreSearching())  // a single core under test: its peak boost
@@ -2209,13 +2528,29 @@ void CoSearchDialog::testOutput() {
 
 void CoSearchDialog::testFinished(int code, bool crashed) {
     if (!test_) return;
-    const qint64 measured = testElapsed_.isValid() ? testElapsed_.elapsed() : -1;
+    qint64 measured = testElapsed_.isValid() ? testElapsed_.elapsed() : -1;
     testElapsed_.invalidate();
     testOutput();                                            // what is left in the pipe
     if (!testBuf_.isEmpty()) { testBuf_ += '\n'; testOutput(); }  // a last line without its newline
     test_->deleteLater();
     test_ = nullptr;
+    // What the user's program left behind would load the next test.
+    const qint64 group = std::exchange(ownGroup_, 0);
+    const bool leftRunning = group > 0 && ::kill(-pid_t(group), SIGKILL) == 0;
+    if (stopIfSuspended()) { reset(tr("Search interrupted by system suspend.")); return; }
     if (abort_) { reset(tr("Cancelled while testing")); return; }
+    if (deferMeasurement([this] { runTest(); })) return;
+    if (trial_->tests[testIndex_].own) {
+        const OwnResult own = judgeOwn(ownTimeUp_, measured, code, crashed, ownError_, leftRunning);
+        if (own == OwnResult::Invalid) {
+            reset(tr("Your own test ended after %1 s with code %2 without testing: check the command.").arg(measured / 1000).arg(code));
+            return;
+        }
+        testEnd_ = {{"status", own == OwnResult::Pass ? "pass" : "fail"}};  // no core is named: all of them back off
+        code = own == OwnResult::Pass ? 0 : 1;
+        crashed = false;
+        measured = -1;  // says nothing about the overhead of the other tests
+    }
     const QString status = testEnd_.value("status").toString();
     if (crashed) {
         // A stress process that dies by a signal on an undervolted core is a failure of that offset.
@@ -2236,7 +2571,15 @@ void CoSearchDialog::testFinished(int code, bool crashed) {
             measuredOverheadMs_ += std::max(qint64(0), measured - expected);
             ++measuredTests_;
         }
-        if (++testIndex_ < trial_->tests.size()) { runTest(); return; }
+        if (++testIndex_ < trial_->tests.size()) {
+            if (!continuous_->isChecked() || !search_->confirming()) { runTest(); return; }
+            QTimer::singleShot(500, this, [this, gen = trialGeneration_] {
+                if (!currentTrial(gen) || test_) return;
+                if (abort_ || stopIfSuspended()) { reset(tr("Interrupted between loads")); return; }
+                runTest();
+            });
+            return;
+        }
     }
     // Allow the Health kernel-event debounce to flush before interpreting this result.
     const auto generation = trialGeneration_;
@@ -2258,10 +2601,12 @@ void CoSearchDialog::scanKernel(std::function<void(bool, const QJsonArray &, qui
 }
 
 void CoSearchDialog::validateFaultLog(Outcome o) {
+    if (deferMeasurement([this, o] { validateFaultLog(o); })) return;
     const auto generation = trialGeneration_;
     scanKernel([this, o, generation](bool ok, const QJsonArray &events, quint64 last) mutable {
-        if (!currentTrial(generation)) return;
+        if (!currentTrial(generation) || stopIfSuspended()) return;
         if (abort_) { reset(tr("Cancelled after CPU test")); return; }
+        if (deferMeasurement([this] { restartInterruptedTrial(); })) return;
         // An unreadable kernel log is NOT evidence of a clean trial.
         if (!ok) { reset(tr("Cannot read classified kernel events; stopping without claiming a clean test.")); return; }
         kmsgSeq_ = std::max(kmsgSeq_, last);
@@ -2279,6 +2624,11 @@ void CoSearchDialog::validateFaultLog(Outcome o) {
                 note(tr("CPU throttling event observed (continuing; no CO temperature limit): %1")
                      .arg(e.value("title").toString()), theme::WARN);
                 continue;
+            }
+            // Memory controller, fabric or SMU by its IPID: no curve value can be passed or failed on it.
+            if (const QString unit = coevidence::sharedUnitName(e.value("source").toString()); kind == "mce" && !unit.isEmpty()) {
+                reset(tr("Hardware error in the %1, not in a CPU core: the curve cannot be judged. Test the memory at stock timings first.").arg(unit));
+                return;
             }
             if (kind == "mce" || kind == "lockup" || kind == "oops") {
                 note(tr("Hardware fault reported during trial: %1").arg(e.value("title").toString()), theme::DANGER);
@@ -2318,6 +2668,7 @@ void CoSearchDialog::validateFaultLog(Outcome o) {
                 }
             }
         }
+        if (stopIfSuspended()) return;
         if (o.interrupted && trial_ && !saveCrashGuard(*search_, *trial_)) {
             reset(tr("Cannot persist a crash guard after a stress worker crash; stopping."));
             return;
@@ -2327,6 +2678,7 @@ void CoSearchDialog::validateFaultLog(Outcome o) {
 }
 
 void CoSearchDialog::finishTrial(const Outcome &o) {
+    if (deferMeasurement([this, o] { finishTrial(o); })) return;
     ++trialGeneration_;
     watch_->stop();
     QJsonArray cpus;
@@ -2340,6 +2692,10 @@ void CoSearchDialog::finishTrial(const Outcome &o) {
     if (!firstFailure_.isEmpty()) attempt["first_failure"] = std::exchange(firstFailure_, QJsonObject());
     attempt["observed_result"] = o.interrupted ? "interrupted" : o.pass ? "pass" : "fail";
     attempt["resolved_ms"] = QDateTime::currentMSecsSinceEpoch();
+    if (search_->confirming() && cleanTime_.isValid()) {
+        attempt["clean_ms"]=o.pass ? double(cleanTime_.elapsed()) : 0.0;
+        if (!o.pass) cleanTime_.invalidate();
+    }
     attempts_.append(attempt);
     trialEvidence_ = {};
     confirmPassed_ = search_->confirming() && o.pass;
@@ -2348,7 +2704,18 @@ void CoSearchDialog::finishTrial(const Outcome &o) {
     note(o.pass ? tr("Passed: %1").arg(trial_->what)
                 : tr("FAILED: %1%2").arg(trial_->what, named.isEmpty() ? QString() : tr(" (CPU %1)").arg(named.join(','))),
          o.pass ? theme::OK : theme::DANGER);
-    search_->report(o);
+    const bool repeat = confirmPassed_ && continuous_->isChecked();
+    if (repeat) {
+        // Continuous mode enabled during this round: it had no physical load and no timer. Count from the next round.
+        if (cleanTime_.isValid())
+            note(tr("Clean rounds: %1 · error-free for %2 s").arg(++cleanRounds_).arg(cleanTime_.elapsed()/1000));
+        else
+            note(tr("Continuous verification starts with the next round."));
+        confirmPassed_ = false;
+    } else {
+        cleanRounds_ = 0;
+        search_->report(o);
+    }
     if (probed >= 0 && search_->coreState(probed).done) {
         const Core &c = search_->cores()[probed];
         note(tr("CCD%1 / %2 finished at %3: it is not tested more negative than that again.")
@@ -2363,9 +2730,22 @@ void CoSearchDialog::finishTrial(const Outcome &o) {
     // A failed write for the next trial triggers reset; the old candidate stays quarantinable.
     refreshTable();
     const auto generation = trialGeneration_;
-    QTimer::singleShot(0, this, [this, generation] {
+    QTimer::singleShot((repeat || (continuous_->isChecked() && search_->confirming())) ? 500 : 0, this, [this, generation] {
         if (generation == trialGeneration_ && running_ && !resetting_) step();
     });
+}
+
+bool CoSearchDialog::stopIfSuspended() {
+    if (suspendInterrupted_) return true;
+    const auto observed = sysinfo::suspendOffsetNs();
+    if (suspendBaselineNs_ < 0) suspendBaselineNs_ = observed;
+    if (!crossedSuspend(suspendBaselineNs_, observed)) return false;
+    suspendInterrupted_ = true;
+    finished_ = false;
+    confirmPassed_ = false;
+    note(tr("Search interrupted by system suspend."), theme::WARN);
+    cancel();
+    return true;
 }
 
 void CoSearchDialog::cancel() {
@@ -2375,16 +2755,27 @@ void CoSearchDialog::cancel() {
         note(tr("Recovery cancellation requested; waiting for the current helper to finish. The journal is protected."), theme::WARN);
         return;
     }
-    if (!running_ && perfTest_) { perfTest_->kill(); return; }
+    if (restoringProfile_) {
+        abort_ = true;
+        stop_->setEnabled(false);
+        resume_->setEnabled(false);
+        return;
+    }
+    if (!running_ && finalizing_) {
+        abort_ = true;
+        if (perfTest_) perfTest_->kill();
+        else if (auto resume = std::exchange(resumeWork_, {})) resume();
+        return;
+    }
     if (!running_ || resetting_) return;
     abort_ = true;
     stop_->setEnabled(false);
     applyTuning_->setEnabled(false);
     if (test_ && test_->state() != QProcess::NotRunning) {
         QPointer<QProcess> pending(test_);
-        test_->terminate();
-        QTimer::singleShot(3000, this, [pending] {
-            if (pending && pending->state() != QProcess::NotRunning) pending->kill();
+        stopTest(SIGTERM);
+        QTimer::singleShot(3000, this, [this, pending] {
+            if (pending && pending == test_) stopTest(SIGKILL);
         });
         return;
     }
@@ -2394,12 +2785,22 @@ void CoSearchDialog::cancel() {
         return;
     }  // its handler resets
     if (applying_ || sceneApplying_) { note(tr("Waiting for in-flight write before resetting.")); return; }
-    reset(tr("Cancelled by user / guard"));
+    reset(suspendInterrupted_ ? tr("Search interrupted by system suspend.") : tr("Cancelled by user / guard"));
+}
+
+void CoSearchDialog::stopForSafeMode() {
+    safeModeRequested_ = true;
+    finished_ = false;
+    confirmPassed_ = false;
+    cancel();
 }
 
 void CoSearchDialog::reset(const QString &reason) {
     if (!running_ || resetting_) return;
     resetting_ = true;
+    resumeWork_ = {};
+    pausedMeasurement_ = false;
+    resume_->hide();
     testElapsed_.invalidate();
     ++trialGeneration_;
     watch_->stop();
@@ -2414,9 +2815,10 @@ void CoSearchDialog::requestStockReset(const QString &reason) {
     // Wait asynchronously; never let the orchestrated reset overtake a live write.
     if (privileged::resourceActive(QStringLiteral("ryzen-curve-optimizer-helper")) ||
         privileged::resourceActive(QStringLiteral("intel-uv-helper"))) {
-        QTimer::singleShot(250, this, [this, reason] { requestStockReset(reason); });
+        pendingStockReset_ = reason;
         return;
     }
+    pendingStockReset_.reset();
     if (!cpuLease_) cpuLease_ = privileged::acquireCpuCurveLease(this);
     if (!cpuLease_) { done(false, reason + tr(" — CPU curve ownership unavailable; no reset dispatched.")); return; }
     privileged::runUntilExit(privileged::helperPath("ryzen-curve-optimizer-helper"), QJsonObject{{"op", "reset"}}, this,
@@ -2425,7 +2827,11 @@ void CoSearchDialog::requestStockReset(const QString &reason) {
 }
 
 void CoSearchDialog::releaseCpuLease() {
-    if (cpuLease_ && privileged::releaseCpuCurveLease(cpuLease_)) cpuLease_ = 0;
+    if (cpuLease_ && privileged::releaseCpuCurveLease(cpuLease_)) {
+        cpuLease_ = 0;
+        sleepInhibitor_ = {};
+        operations::notifyChanged();
+    }
 }
 
 bool CoSearchDialog::saveProfile(const QString &name, int margin) const {
@@ -2457,10 +2863,12 @@ void CoSearchDialog::updateResultButtons() {
 }
 
 void CoSearchDialog::saveResultAs() {
-    if (operationActive() || !search_) return;
+    const auto session = unlock::Manager::instance().writeSession();
+    if (!session || operationActive() || !search_) return;
     const QString date = QDateTime::currentDateTime().toString("yyyy-MM-dd HHmm");
     QString name = finished_ ? tr("CO search %1").arg(date) : tr("CO search %1 (not verified)").arg(date);
     QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("coSaveProfile"));
     dlg.setWindowTitle(tr("Save Result as Profile"));
     auto *form = new QFormLayout(&dlg);
     if (!finished_) {
@@ -2492,6 +2900,7 @@ void CoSearchDialog::saveResultAs() {
     if (QFileInfo::exists(ryzen::profilesDir() + '/' + name + ".json") &&
         QMessageBox::question(this, tr("Overwrite profile"), tr("A profile named '%1' exists. Replace it?").arg(name),
                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+    if (!unlock::Manager::instance().canWrite(session)) return;
     if (!saveProfile(name, margin->value())) { QMessageBox::critical(this, tr("Save failed"), tr("Could not write the profile.")); return; }
     reloadPresets();
     note((finished_ ? tr("Result saved as Ryzen Curve profile '%1'.").arg(name)
@@ -2508,7 +2917,7 @@ void CoSearchDialog::loadResultIntoStarts() {
         const Core &c = search_->cores()[i];
         const int key = coreKey(c.ccd, c.slot);
         if (search_->mode() == Mode::PerCore && search_->coreState(i).excluded) continue;  // stays unticked
-        starts_[key] = std::clamp(v[i], -50, 0);
+        starts_[key] = std::clamp(v[i], ryzen::coFloor(), 0);
         set << QStringLiteral("CCD%1/%2 %3").arg(c.ccd).arg(c.slot).arg(starts_[key]);
     }
     preset_->setCurrentIndex(0);
@@ -2531,7 +2940,7 @@ void CoSearchDialog::watchTick() {
     mceWatch_ = now;
     const auto generation = trialGeneration_;
     auto keep = [this, generation](const QList<coevidence::Record> &records) {
-        if (records.isEmpty() || !currentTrial(generation)) return;
+        if (records.isEmpty() || pausedMeasurement_ || !currentTrial(generation)) return;
         for (const auto &r : records) {
             if (evidence_.size() >= 64) break;
             evidence_.append(r.toJson());
@@ -2546,13 +2955,13 @@ void CoSearchDialog::watchTick() {
         [this, keep, generation](const privileged::Result &r) {
             // Release the single-flight slot even if the result was superseded.
             watchBusy_ = false;
-            if (!currentTrial(generation) || !r.ok()) return;
+            if (pausedMeasurement_ || !currentTrial(generation) || !r.ok()) return;
             watchSeq_ = std::max(watchSeq_, quint64(r.json.value("last_seq").toDouble()));
             QList<coevidence::Record> records;
             for (const QJsonValue &v : r.json.value("events").toArray()) {
                 const QJsonObject e = v.toObject();
                 if (e.value("kind").toString() != "mce" && e.value("kind").toString() != "lockup") continue;
-                if (const auto rec = coevidence::fromKernelText(e.value("text").toString(), QStringLiteral("watch-kernel"))) records << *rec;
+                if (const auto rec = coevidence::fromEvent(e, QStringLiteral("watch-kernel"))) records << *rec;
             }
             keep(records);
         }, 30000);
@@ -2599,7 +3008,7 @@ void CoSearchDialog::done(bool resetOk, const QString &reason) {
         {"topology", topology}, {"cpu_fingerprint",fingerprint}, {"cpu_model",cpu}, {"reset_ok", resetOk}, {"complete", finished_ && resetOk},
         {"verification_passed", finished_ && confirmPassed_},
         {"bios", biosVersion()}, {"verify_profile", verifiedProfile_}, {"notes", reason},
-        {"attempts", attempts_}, {"reboots", hardReboots_}};
+        {"initial_stock_chunks",initialStock_}, {"attempts", attempts_}, {"reboots", hardReboots_}};
     if (trial_ && !trialEvidence_.isEmpty()) {
         auto unresolved = trialEvidence_; unresolved["what"] = trial_->what;
         unresolved["observed_result"] = QStringLiteral("unknown");
@@ -2608,10 +3017,17 @@ void CoSearchDialog::done(bool resetOk, const QString &reason) {
     const bool archived = coarchive::append(path, archiveRecord);
     trialEvidence_ = {};
     if (!archived && !quitting_) note(tr("Could not save CO session history; existing archive was preserved."), theme::WARN);
-    // A freeze or an application quit leaves the journal behind for a resume; a search that ended here does not.
+    // Keep the journal through a freeze, application quit or system suspend for recovery.
     // Never erase evidence merely because the algorithm finished: an unsuccessful stock
     // reset can leave the last CO value applied and the recovery journal is still needed.
-    if (!quitting_ && resetOk) QFile::remove(journalPath());
+    if (resetOk && (quitting_ || suspendInterrupted_) && search_) {
+        cleanExit_ = trial_.has_value();
+        writeJournal();
+    } else if (resetOk && journalSnapshot_) {
+        if (!corecovery::remove(journalPath(), journalSnapshot_))
+            note(tr("Cannot remove the CO search journal"), theme::WARN);
+        journalSnapshot_.reset();
+    }
     finalizing_ = resetOk && !quitting_;
     running_ = false;
     resetting_ = false;
@@ -2621,10 +3037,10 @@ void CoSearchDialog::done(bool resetOk, const QString &reason) {
     trial_.reset();
     if (resetOk) estimate_->setText(tr("Search load remaining: 0 s. Throughput comparison and scene restoration are separate."));
     else estimate_->setText(tr("Remaining time unknown: stock reset was not confirmed."));
+    operations::notifyChanged();
     if (quitting_) { releaseCpuLease(); return; }
     if (!resetOk) releaseCpuLease();
-    go_->setEnabled(false);
-    for (QWidget *w : std::initializer_list<QWidget *>{mode_, level_, limit_, scene_, verifyBtn_, guardsBtn_}) w->setEnabled(!finalizing_);
+    for (QWidget *w : std::initializer_list<QWidget *>{go_, mode_, level_, limit_, scene_, verifyBtn_, guardsBtn_}) w->setEnabled(!finalizing_);
     stop_->setEnabled(false);
     refreshTable();
     updateResultButtons();
@@ -2648,8 +3064,11 @@ void CoSearchDialog::done(bool resetOk, const QString &reason) {
         QStringList v;
         for (int x : search_->values()) v << QString::number(x);
         const QString date = QDateTime::currentDateTime().toString("yyyy-MM-dd HHmm");
-        const QString profile = verifiedProfile_.isEmpty() ? QStringLiteral("CO search %1").arg(date)
+        const QString baseName = verifiedProfile_.isEmpty() ? QStringLiteral("CO search %1").arg(date)
                                                            : QStringLiteral("%1 (verified %2)").arg(verifiedProfile_.left(60), date);
+        QString profile = baseName;
+        for (int suffix = 2; QFileInfo::exists(ryzen::profilesDir() + '/' + profile + ".json"); ++suffix)
+            profile = baseName + QStringLiteral(" (%1)").arg(suffix);
         const bool saved = saveProfile(profile);
         reloadPresets();  // the result can be the next search's preset
         note(tr("SMU reset confirmed. Result: %1. %2").arg(v.join(' '),
@@ -2664,8 +3083,14 @@ void CoSearchDialog::done(bool resetOk, const QString &reason) {
     // Keep the CPU lease through the tracked restoration transaction, including
     // its CPU steps. A queued/replaced request with the same name is not a receipt.
     auto finishRestoration = [this] {
+        guard_->stop();
+        resumeWork_ = {};
+        pausedMeasurement_ = false;
+        resume_->hide();
+        stop_->setEnabled(false);
         releaseCpuLease();
         finalizing_ = false;
+        operations::notifyChanged();
         go_->setEnabled(!operationActive());
         for (QWidget *w : std::initializer_list<QWidget *>{mode_, level_, limit_, scene_, verifyBtn_, guardsBtn_}) w->setEnabled(!operationActive());
         updateEstimate();
@@ -2679,6 +3104,6 @@ void CoSearchDialog::done(bool resetOk, const QString &reason) {
         finishRestoration();
     };
     // Stock run now, under the same scene and on a CPU as warm as the curve's run; the scene changes after it.
-    if (!curveRun_.isEmpty()) compareThroughput(restoreScene);
+    if (!curveRun_.isEmpty() && !safeModeRequested_) { guard_->start(); compareThroughput(restoreScene); }
     else restoreScene();
 }

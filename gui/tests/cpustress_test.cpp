@@ -20,6 +20,13 @@ static Run fed(const QStringList &lines) {
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
 
+    CHECK(presetApply({{"ok", true}, {"applied", true}, {"results", QJsonArray{}}}) == PresetApply::Applied);
+    CHECK(presetApply({{"ok", true}, {"applied", false}}) == PresetApply::Shared);
+    CHECK(presetApply({{"ok", false}, {"applied", false}, {"results", QJsonArray{QJsonObject{{"written", 1}}}}})
+          == PresetApply::Partial);
+    CHECK(presetApply({{"ok", false}, {"applied", true}, {"results", QJsonArray{}}}) == PresetApply::Partial);
+    CHECK(presetApply({{"ok", false}, {"error", "too many concurrent game sessions"}}) == PresetApply::Rejected);
+
     // Plan: cycles only for the per-core test; transitions for both.
     CHECK(plan(Mode::PerCore, "sse", 180, false).args == (QStringList{"percore", "--load", "sse", "--seconds", "180"}));
     CHECK(plan(Mode::PerCore, "avx2", 60, true, 3).args
@@ -32,6 +39,8 @@ int main(int argc, char **argv) {
     // info: cores with their siblings, only the loads this CPU runs.
     const Info info = parseInfo(R"j({"cores":[{"cpus":[0,16],"l3":0},{"cpus":[1,17],"l3":0},{"cpus":[],"l3":1}],"loads":{"sse":true,"avx2":true,"avx512":false}})j");
     CHECK(info.cores.size() == 2 && info.cores[1] == (QList<int>{1, 17}) && info.loads == (QStringList{"sse", "avx2"}));
+    CHECK(parseInfo(R"j({"cores":[],"loads":{"sse":true,"fftram":true}})j").loads == (QStringList{"sse", "fftram"}));
+    CHECK(plan(Mode::AllCore, "fftram", 600, false).args == (QStringList{"allcore", "--load", "fftram", "--seconds", "600"}));
     CHECK(parseInfo("garbage").cores.isEmpty());
 
     const auto start = QJsonObject{{"kernels", QJsonArray{"fft-sse", "fft-avx2", "ntt"}}};
@@ -42,6 +51,16 @@ int main(int argc, char **argv) {
     CHECK(failure.value("kernel").toString() == QLatin1String("wake-fft-sse") && failure.value("idle_ms").toInt() == 180);
     CHECK(failure.value("args").toArray().size() == 3);
     CHECK(plan(Mode::AllCore, "power", 60, false).error.isEmpty());
+
+    // The CO cycle counts in minutes, core switching is one run for all cores; both bring their own pauses.
+    CHECK(plan(Mode::PerCore, "co", 180, true, 4).args == (QStringList{"percore", "--load", "co", "--cycles", "3"}));
+    CHECK(plan(Mode::AllCore, "co", 3600, false).args == (QStringList{"allcore", "--load", "co", "--cycles", "60"}));
+    CHECK(plan(Mode::PerCore, "co", 90, false).error == QLatin1String("seconds"));
+    CHECK(plan(Mode::PerCore, "hop", 300, true, 4).args == (QStringList{"percore", "--load", "hop", "--seconds", "300"}));
+    CHECK(plan(Mode::AllCore, "hop", 300, false).error == QLatin1String("load"));
+    CHECK(plan(Mode::PerCore, "transient", 60, true, 2).args
+          == (QStringList{"percore", "--load", "transient", "--seconds", "60", "--cycles", "2", "--transitions"}));
+    CHECK(usesRam("mem") && usesRam("fftram") && !usesRam("cache"));
 
     // Output lines: a pass of the per-core test.
     Run r;
@@ -106,6 +125,15 @@ int main(int argc, char **argv) {
     CHECK(verification(all, "daily", "0000").isEmpty());  // the profile was edited since
     all.append(QJsonObject{{"curve", "profile:daily"}, {"profile_hash", h}, {"verdict", "crashed"}, {"t", 4}});
     CHECK(verification(all, "daily", h).value("verdict").toString() == "crashed");
+
+    // A wrong result of a load that works in RAM does not name the core; a kernel error during the run does.
+    const auto failedRun = [](const char *load, int faults) {
+        return QJsonObject{{"verdict", "fail"}, {"load", load}, {"errors", 1}, {"faults", faults}};
+    };
+    CHECK(ramSuspect(failedRun("mem", 0)) && ramSuspect(failedRun("fftram", 0)));
+    CHECK(!ramSuspect(failedRun("mem", 1)) && !ramSuspect(failedRun("sse", 0)));
+    CHECK(!ramSuspect(QJsonObject{{"verdict", "crashed"}, {"load", "mem"}}));
+    CHECK(!ramSuspect(QJsonObject{{"verdict", "pass"}, {"load", "mem"}, {"faults", 0}}));
 
     if (failures) std::fprintf(stderr, "%d failure(s)\n", failures);
     else std::printf("cpustress_test: all checks passed\n");

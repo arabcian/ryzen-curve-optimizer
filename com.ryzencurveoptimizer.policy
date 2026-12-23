@@ -29,9 +29,9 @@
   -->
 
   <action id="com.ryzencurveoptimizer.set-curve">
-    <description>Apply Ryzen Curve Optimizer offsets via the Ryzen Curve Optimizer applet</description>
+    <description>Apply Curve Optimizer offsets and power limits via the Ryzen Curve Optimizer applet</description>
     <description xml:lang="tr">Ryzen Curve Optimizer uygulaması üzerinden Curve Optimizer ofsetlerini uygula</description>
-    <message>Authentication is required to change the CPU Curve Optimizer voltage offsets</message>
+    <message>Authentication is required to change the CPU Curve Optimizer offsets and power limits</message>
     <message xml:lang="tr">CPU Curve Optimizer voltaj offsetlerini değiştirmek için kimlik doğrulama gerekiyor</message>
 
     <defaults>
@@ -62,6 +62,23 @@
     </defaults>
 
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/ryzen-curve-optimizer/health-reader</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+
+  <!-- Sets the unlock PIN: the administrator password every time, never kept. -->
+  <action id="com.ryzencurveoptimizer.set-pin">
+    <description>Set the Ryzen Curve Optimizer unlock PIN</description>
+    <description xml:lang="tr">Ryzen Curve Optimizer kilit açma PIN’ini belirle</description>
+    <message>Authentication is required to set the unlock PIN</message>
+    <message xml:lang="tr">Kilit açma PIN’ini belirlemek için kimlik doğrulama gerekiyor</message>
+
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/ryzen-curve-optimizer/rco-pin-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
   </action>
 

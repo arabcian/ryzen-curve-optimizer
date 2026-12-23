@@ -1,7 +1,7 @@
 #pragma once
 // The first wrong result of a CO Search trial, with what is needed to run it again: the core and its CO value,
 // the kernel that was running, its data seed, the wait before the failing wake burst and the exact test command.
-// Built from centurion-cpustress JSON lines; fields the tool did not report stay absent (never guessed).
+// Built from ryzen-cpustress JSON lines; fields the tool did not report stay absent (never guessed).
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>

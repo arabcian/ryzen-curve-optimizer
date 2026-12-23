@@ -85,6 +85,8 @@ fi
 
 # ── Saved profiles and settings ───────────────────────────────────────
 if [ "$PURGE" -eq 1 ]; then
+    info "Removing /etc/$APP_ID (unlock PIN, profile approvals) and /var/log/$APP_ID"
+    rm -rf "$DESTDIR/etc/$APP_ID" "$DESTDIR/var/log/$APP_ID"
     # They live under each user's own $XDG_CONFIG_HOME (or ~/.config as a
     # fallback), so there is no single system-wide path — walk every real
     # user's home instead. Read the whole file first: the loop body must not
@@ -114,7 +116,7 @@ if [ "$PURGE" -eq 1 ]; then
         fi
     done < <(cat /etc/passwd)
 else
-    echo "-> Saved profiles and settings were left in place (~/.config/$APP_ID/)."
+    echo "-> Saved profiles and settings were left in place (~/.config/$APP_ID/, /etc/$APP_ID/, /var/log/$APP_ID/)."
     echo "   Re-run with --purge to remove them too."
 fi
 

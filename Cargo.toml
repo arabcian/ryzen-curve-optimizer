@@ -1,6 +1,6 @@
 [package]
 name = "ryzen-curve-optimizer-helper"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Ryzen Curve Optimizer root helper (pkexec target): native SMU access, no ryzenadj"
@@ -11,6 +11,7 @@ members = [".", "crates/ryzen-cpustress"]
 resolver = "2"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
 

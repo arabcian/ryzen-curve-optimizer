@@ -60,8 +60,13 @@ pub fn scrub(s: &str) -> String {
     while i < b.len() {
         let st = if b[i..].starts_with(b"0x") { i + 2 } else { i };
         let boundary = i == 0 || !b[i - 1].is_ascii_hexdigit();
-        let hex = b[st..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
-        if boundary && hex >= 16 && b[st..st + 4].eq_ignore_ascii_case(b"ffff") {
+        // Only count a hex run when it can actually be a kernel address.
+        // Long ordinary values (e.g. CPU masks) used to rescan the same run
+        // for every character, making a broad sysfs capture quadratic.
+        let hex = if boundary && b.get(st..st+4).is_some_and(|p| p.eq_ignore_ascii_case(b"ffff")) {
+            b[st..].iter().take_while(|c| c.is_ascii_hexdigit()).count()
+        } else { 0 };
+        if hex >= 16 {
             out.push_str("<addr>");
             i = st + hex;
         } else {
@@ -90,6 +95,11 @@ pub fn classify(msg: &str) -> Option<Value> {
     }
     let has = |s: &str| msg.contains(s);
     let ev = |kind: &str, level: &str, title: &str| Some(json!({"kind": kind, "level": level, "title": title, "text": clip(msg)}));
+    // Kernel prints this error form only for SCX error exits; normal detach
+    // says "unregistered" and does not count as an instability event.
+    if msg.starts_with("sched_ext: BPF scheduler \"") && msg.contains("\" disabled (") {
+        return ev("sched_ext", "error", "sched_ext scheduler disabled by kernel");
+    }
     if has("NVRM") && (has("heartbeat timed out") || has("GSP Timeout") || has("_kgspIsHeartbeatTimedOut")) {
         return ev("gsp", "critical", "NVIDIA GSP firmware timeout");
     }
@@ -145,8 +155,7 @@ pub fn classify(msg: &str) -> Option<Value> {
         return ev("f2fs", "critical", "F2FS integrity / checkpoint / I/O failure");
     }
     // File systems: only the kernel's own error reports, not warnings or mount chatter.
-    if has("EXT4-fs error") || msg.starts_with("BTRFS error") || (msg.starts_with("BTRFS warning") && has("csum failed"))
-        || (msg.starts_with("XFS") && (has("Corruption") || has("corruption detected"))) {
+    if is_fs_error(msg, &lower) {
         return ev("fs", "critical", "File system error (possible disk or data corruption)");
     }
     // Intel iGPU: i915 hang, xe job timeout / engine reset.
@@ -191,6 +200,31 @@ pub fn classify(msg: &str) -> Option<Value> {
     None
 }
 
+/// A file system's own error report (F2FS is classified on its own, before this). Each driver prints
+/// its errors with its own prefix; mount, info and routine warning lines never match.
+fn is_fs_error(msg: &str, lower: &str) -> bool {
+    let has = |s: &str| msg.contains(s);
+    let starts = |s: &str| msg.starts_with(s);
+    // ext2/3/4 (and jbd2, ext3/4's journal)
+    has("EXT4-fs error") || starts("EXT2-fs error") || starts("EXT3-fs error")
+        || (starts("EXT4-fs") && has("Remounting filesystem read-only"))
+        || starts("Aborting journal on device") || (starts("JBD2:") && has("IO error"))
+        // btrfs
+        || starts("BTRFS error") || starts("BTRFS critical") || starts("BTRFS: error")
+        || (starts("BTRFS warning") && has("csum failed"))
+        // xfs
+        || (starts("XFS") && (has("Corruption") || has("corruption detected") || has("has been shut down")
+            || has("metadata I/O error") || has("log I/O error")))
+        // FAT, exFAT, UDF, NILFS2, UBIFS, squashfs: "<NAME>-fs (dev): error, …" / "<NAME> error …"
+        || (starts("FAT-fs") && has("error")) || (starts("exFAT-fs") && has("error"))
+        || (starts("UDF-fs") && has("error")) || starts("NILFS error") || starts("UBIFS error")
+        || starts("SQUASHFS error")
+        // ntfs3 and bcachefs print errors without a fixed prefix word
+        || (lower.starts_with("ntfs3") && (lower.contains("corrupt") || lower.contains("i/o error") || lower.contains("failed to read")))
+        || (lower.starts_with("bcachefs") && (lower.contains(" error") || lower.contains("inconsistenc")
+            || lower.contains("emergency read only") || lower.contains("emergency read-only")))
+}
+
 /// Read a decimal token after an exact delimiter, without inferring missing IDs.
 fn decimal_after(text: &str, key: &str) -> Option<u32> {
     let tail = text.split_once(key)?.1.trim_start();
@@ -214,49 +248,54 @@ fn mce_status_corrected(msg: &str) -> bool {
     u64::from_str_radix(hex.trim_start_matches("0x"), 16).is_ok_and(|s| s >> 63 & 1 == 1 && s >> 61 & 1 == 0)
 }
 
-/// Reads every /dev/kmsg record with seq > since. Err("EPERM") when the caller
-/// may not read the kernel log (kernel.dmesg_restrict).
-fn kmsg_events(since: u64) -> Result<(Vec<Value>, u64), String> {
-    let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open("/dev/kmsg").map_err(|e| if e.raw_os_error() == Some(libc::EPERM) || e.raw_os_error() == Some(libc::EACCES) { "EPERM".to_string() } else { format!("/dev/kmsg: {e}") })?;
-    let (mut out, mut last) = (Vec::new(), since);
-    let mut buf = vec![0u8; 8192];
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let rec = String::from_utf8_lossy(&buf[..n]);
-                let Some((head, body)) = rec.split_once(';') else { continue };
-                let mut h = head.split(',');
-                let _pri = h.next();
-                let Some(seq) = h.next().and_then(|s| s.parse::<u64>().ok()) else { continue };
-                let ts: u64 = h.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                last = last.max(seq);
-                if seq <= since { continue; }
-                let msg = body.lines().next().unwrap_or("");
-                if let Some(mut e) = classify(msg) {
-                    e["seq"] = json!(seq);
-                    e["ts_us"] = json!(ts);
-                    out.push(e);
-                }
-            }
-            Err(e) if e.raw_os_error() == Some(libc::EPIPE) => continue,  // record overwritten meanwhile
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("/dev/kmsg: {e}")),
-        }
+/// The shared unit an IPID names: the hardware ID (bits 43:32) of the MCA bank that logged the error, as in
+/// the kernel's smca_hwid_mcatypes. Core and L3 banks (0x0B0) and IDs not listed here give None: the bank
+/// number keeps deciding there. The CPU printed next to such an error is only the one that read the bank.
+fn ipid_source(msg: &str) -> Option<&'static str> {
+    if !msg.contains("[Hardware Error]") { return None; }
+    let tail = msg.split_once("IPID")?.1.trim_start_matches([':', ' ']);
+    let tail = tail.strip_prefix("0x").unwrap_or(tail);
+    let hex: String = tail.chars().take_while(char::is_ascii_hexdigit).collect();
+    match (u64::from_str_radix(&hex, 16).ok()? >> 32) & 0xFFF {
+        0x096 => Some("umc"),
+        0x02E => Some("fabric"),
+        0x001 => Some("smu"),
+        _ => None,
     }
-    if out.len() > MAX_EVENTS { out.drain(..out.len() - MAX_EVENTS); }
-    Ok((out, last))
 }
 
-/// Every kernel log record of level warning or worse (pri & 7 <= 4) with seq > since,
-/// continuation lines (leading space) folded into their record. Returns the newest
-/// MAX_KLOG records. Err("EPERM") when the kernel log is restricted.
-fn klog_records(since: u64) -> Result<(Vec<Value>, u64), String> {
-    let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open("/dev/kmsg").map_err(|e| if e.raw_os_error() == Some(libc::EPERM) || e.raw_os_error() == Some(libc::EACCES) { "EPERM".to_string() } else { format!("/dev/kmsg: {e}") })?;
-    let (mut out, mut last) = (Vec::new(), since);
+/// Adds "source" to the machine check each IPID line belongs to: the last one printed just before it.
+fn attach_sources(events: &mut [Value], sources: &[(u64, &'static str)]) {
+    for &(seq, source) in sources {
+        if let Some(e) = events.iter_mut().rev().find(|e| e["seq"].as_u64().is_some_and(|s| s < seq)) {
+            if e["kind"] == "mce" && e["bank"].is_u64() && e["seq"].as_u64().is_some_and(|s| seq - s <= 4) { e["source"] = json!(source); }
+        }
+    }
+}
+
+/// What one pass over /dev/kmsg covered. `more`: the page filled up before the end of the buffer, so
+/// the cursor stops at the last record handed back and the caller asks again at once. `lost`: records
+/// the kernel overwrote before they were read (gaps in the sequence numbers after the cursor).
+/// `overrun`: the kernel reported EPIPE (a record was overwritten while it was being read).
+#[derive(Debug, Default, PartialEq)]
+struct Coverage { more: bool, lost: u64, overrun: bool }
+
+/// One parsed /dev/kmsg record: priority, sequence number, timestamp and body.
+struct KRecord<'a> { pri: u32, seq: u64, ts: u64, body: &'a str }
+
+fn open_kmsg() -> Result<std::fs::File, String> {
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open("/dev/kmsg").map_err(|e| if e.raw_os_error() == Some(libc::EPERM) || e.raw_os_error() == Some(libc::EACCES) { "EPERM".to_string() } else { format!("/dev/kmsg: {e}") })
+}
+
+/// Reads records with seq > since and keeps what `keep` maps to a value, at most `cap` of them. The
+/// returned cursor covers exactly the records that were examined: when the page fills, it stops before
+/// the record that did not fit, so a later call with that cursor continues there and nothing is dropped.
+fn read_kmsg<R: Read>(f: &mut R, since: u64, cap: usize, mut keep: impl FnMut(&KRecord) -> Option<Value>)
+    -> Result<(Vec<Value>, u64, Coverage), String> {
+    let (mut out, mut last, mut cov) = (Vec::new(), since, Coverage::default());
+    // The first record not yet seen: seq 0 on a first pass, else the one after the cursor.
+    let mut expected = if since == 0 { 0 } else { since.saturating_add(1) };
     let mut buf = vec![0u8; 8192];
     loop {
         match f.read(&mut buf) {
@@ -268,30 +307,100 @@ fn klog_records(since: u64) -> Result<(Vec<Value>, u64), String> {
                 let Some(pri) = h.next().and_then(|s| s.parse::<u32>().ok()) else { continue };
                 let Some(seq) = h.next().and_then(|s| s.parse::<u64>().ok()) else { continue };
                 let ts: u64 = h.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                if seq < expected { last = last.max(seq); continue; }
+                if seq > expected { cov.lost = cov.lost.saturating_add(seq - expected); }
+                expected = seq.saturating_add(1);
+                if seq <= since { last = last.max(seq); continue; }
+                if let Some(v) = keep(&KRecord { pri, seq, ts, body }) {
+                    if out.len() >= cap {
+                        // Not consumed: the next page starts with this record.
+                        cov.more = true;
+                        last = seq - 1;
+                        break;
+                    }
+                    out.push(v);
+                }
                 last = last.max(seq);
-                if seq <= since || pri & 7 > 4 { continue; }
-                // Body: the message (may span several lines), then " KEY=value" dictionary
-                // lines (leading space) that dmesg does not print either.
-                let msg: String = body.lines().take_while(|l| !l.starts_with(' ')).collect::<Vec<_>>().join(" ⏎ ")
-                    .chars().take(1000).collect();
-                let msg = scrub(&msg);
-                out.push(json!({"seq": seq, "ts_us": ts, "level": pri & 7, "msg": msg}));
             }
-            Err(e) if e.raw_os_error() == Some(libc::EPIPE) => continue,
+            Err(e) if e.raw_os_error() == Some(libc::EPIPE) => { cov.overrun = true; continue }  // record overwritten meanwhile
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("/dev/kmsg: {e}")),
         }
     }
-    if out.len() > MAX_KLOG { out.drain(..out.len() - MAX_KLOG); }
-    Ok((out, last))
+    Ok((out, last, cov))
 }
 
-/// {"ok", "records", "last_seq", "boot_id"} or {"ok": false, "needs_root": true}.
+/// Reads /dev/kmsg records with seq > since, classified events only, one page of at most MAX_EVENTS.
+/// Err("EPERM") when the caller may not read the kernel log (kernel.dmesg_restrict).
+fn kmsg_events(since: u64) -> Result<(Vec<Value>, u64, Coverage), String> {
+    events_from(&mut open_kmsg()?, since)
+}
+
+fn events_from<R: Read>(f: &mut R, since: u64) -> Result<(Vec<Value>, u64, Coverage), String> {
+    let mut sources = Vec::new();
+    let mut page = read_kmsg(f, since, MAX_EVENTS, |r| {
+        let msg = r.body.lines().next().unwrap_or("");
+        if let Some(source) = ipid_source(msg) { sources.push((r.seq, source)); }
+        let mut e = classify(msg)?;
+        e["seq"] = json!(r.seq);
+        e["ts_us"] = json!(r.ts);
+        Some(e)
+    })?;
+    attach_sources(&mut page.0, &sources);
+    Ok(page)
+}
+
+/// How long one phase of a suspend took, from "PM: noirq resume of devices complete after 12.345 msecs" (logged only with
+/// /sys/power/pm_debug_messages): (is it part of the resume, ms).
+fn pm_phase(msg: &str) -> Option<(bool, f64)> {
+    let (phase, time) = msg.strip_prefix("PM: ")?.split_once(" of devices complete after ")?;
+    let ms = time.strip_suffix(" msecs")?.parse().ok()?;
+    match phase.split(' ').next_back()? { "suspend" => Some((false, ms)), "resume" => Some((true, ms)), _ => None }
+}
+
+/// After `since`: the classified events, the time devices took to (suspend, resume) in ms, and the next cursor.
+pub fn sleep_log(since: u64) -> (Vec<Value>, Option<f64>, Option<f64>, u64) {
+    let mut took = [None, None];
+    let read = open_kmsg().and_then(|mut f| read_kmsg(&mut f, since, usize::MAX, |r| {
+        let msg = r.body.lines().next().unwrap_or("");
+        if let Some((resume, ms)) = pm_phase(msg) { *took[usize::from(resume)].get_or_insert(0.0) += ms; }
+        classify(msg)
+    }));
+    let (mut events, last) = read.map(|(events, last, _)| (events, last)).unwrap_or((Vec::new(), since));
+    events.truncate(50);
+    (events, took[0], took[1], last)
+}
+
+/// Whether the Kernel log keeps a record: every record of level warning or worse (level <= 4), and
+/// below that only what `classify` recognises as a hardware/driver fault. The NVIDIA driver prints
+/// "NVRM: Xid" below warning level, so a level filter alone dropped Xids that the Events list showed.
+fn klog_keeps(level: u32, first_line: &str) -> bool {
+    level <= 4 || classify(first_line).is_some()
+}
+
+/// Every kernel log record of level warning or worse (pri & 7 <= 4) with seq > since, plus the
+/// lower-level records `klog_keeps` lets through (reported as level 4: the saved format ends at
+/// WARN), continuation lines (leading space) folded into their record. One page of at most MAX_KLOG
+/// records. Err("EPERM") when the kernel log is restricted.
+fn klog_records(since: u64) -> Result<(Vec<Value>, u64, Coverage), String> {
+    let mut f = open_kmsg()?;
+    read_kmsg(&mut f, since, MAX_KLOG, |r| {
+        if !klog_keeps(r.pri & 7, r.body.lines().next().unwrap_or("")) { return None; }
+        // Body: the message (may span several lines), then " KEY=value" dictionary
+        // lines (leading space) that dmesg does not print either.
+        let msg: String = r.body.lines().take_while(|l| !l.starts_with(' ')).collect::<Vec<_>>().join(" ⏎ ")
+            .chars().take(1000).collect();
+        Some(json!({"seq": r.seq, "ts_us": r.ts, "level": (r.pri & 7).min(4), "msg": scrub(&msg)}))
+    })
+}
+
+/// {"ok", "records", "last_seq", "boot_id", "more", "lost", "overrun"} or {"ok": false, "needs_root": true}.
 pub fn klog(since: u64) -> Value {
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim().to_owned();
     match klog_records(since) {
-        Ok((records, last)) => json!({"ok": true, "records": records, "last_seq": last, "boot_id": boot_id}),
+        Ok((records, last, cov)) => json!({"ok": true, "records": records, "last_seq": last, "boot_id": boot_id,
+            "more": cov.more, "lost": cov.lost, "overrun": cov.overrun}),
         Err(e) if e == "EPERM" => json!({"ok": false, "needs_root": true, "error": "the kernel log is restricted (kernel.dmesg_restrict=1)"}),
         Err(e) => json!({"ok": false, "error": e}),
     }
@@ -340,11 +449,12 @@ fn aer_counters() -> Vec<Value> {
     v
 }
 
-/// {"ok", "events", "last_seq", "boot_id", "aer"} or {"ok": false, "needs_root": true}.
+/// {"ok", "events", "last_seq", "boot_id", "aer", "more", "lost", "overrun"} or {"ok": false, "needs_root": true}.
 pub fn scan(since: u64) -> Value {
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim().to_owned();
     match kmsg_events(since) {
-        Ok((events, last)) => json!({"ok": true, "events": events, "last_seq": last, "boot_id": boot_id, "aer": aer_counters()}),
+        Ok((events, last, cov)) => json!({"ok": true, "events": events, "last_seq": last, "boot_id": boot_id, "aer": aer_counters(),
+            "more": cov.more, "lost": cov.lost, "overrun": cov.overrun}),
         Err(e) if e == "EPERM" => json!({"ok": false, "needs_root": true, "error": "the kernel log is restricted (kernel.dmesg_restrict=1)"}),
         Err(e) => json!({"ok": false, "error": e}),
     }
@@ -353,6 +463,20 @@ pub fn scan(since: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sched_ext_error_not_normal_detach() {
+        let e=classify("sched_ext: BPF scheduler \"lavd_1.0\" disabled (runnable task stall)").unwrap();
+        assert_eq!(e["kind"],"sched_ext");
+        assert_eq!(e["level"],"error");
+        assert!(classify("sched_ext: BPF scheduler \"lavd_1.0\" unregistered").is_none());
+    }
+    #[test]
+    fn suspend_phases_are_timed() {
+        assert_eq!(pm_phase("PM: suspend of devices complete after 812.345 msecs"), Some((false, 812.345)));
+        assert_eq!(pm_phase("PM: noirq resume of devices complete after 1.5 msecs"), Some((true, 1.5)));
+        assert_eq!(pm_phase("PM: suspend of devices aborted after 812.345 msecs"), None);
+        assert_eq!(pm_phase("PM: suspend entry (s2idle)"), None);
+    }
     #[test]
     fn aer_sysfs_format_and_unknowns() {
         // As the kernel prints it: "%s %llu" per error, then "TOTAL_%s %llu".
@@ -366,11 +490,68 @@ mod tests {
         assert_eq!(aer_total("TOTAL_ERR_COR: unreadable\n", "TOTAL_ERR_COR"), None);
         assert_eq!(aer_total("TOTAL_ERR_COR: 18446744073709551616", "TOTAL_ERR_COR"), None);
     }
+    /// /dev/kmsg as a sequence of reads: one record per read, or an error.
+    struct FakeKmsg(std::collections::VecDeque<Result<String, i32>>);
+    impl Read for FakeKmsg {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.pop_front() {
+                None => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                Some(Err(code)) => Err(std::io::Error::from_raw_os_error(code)),
+                Some(Ok(s)) => { buf[..s.len()].copy_from_slice(s.as_bytes()); Ok(s.len()) }
+            }
+        }
+    }
+    fn fake(seqs: &[u64]) -> FakeKmsg {
+        FakeKmsg(seqs.iter().map(|s| Ok(format!("3,{s},{},-;NVRM: Xid (PCI:0000:01:00): 79, pid=1, GPU has fallen off the bus.\n", s * 10))).collect())
+    }
+    fn all(r: &KRecord) -> Option<Value> { Some(json!(r.seq)) }
+    #[test]
+    fn kmsg_pages_without_dropping_records() {
+        // Five records, pages of two: every record arrives exactly once across the pages.
+        let mut got = Vec::new();
+        let mut since = 0;
+        loop {
+            let (page, last, cov) = read_kmsg(&mut fake(&[1, 2, 3, 4, 5]), since, 2, all).unwrap();
+            got.extend(page.iter().map(|v| v.as_u64().unwrap()));
+            assert_eq!(cov.lost, if since == 0 { 1 } else { 0 }, "seq 0 was never seen on the first pass");
+            since = last;
+            if !cov.more { break; }
+        }
+        assert_eq!(got, vec![1, 2, 3, 4, 5]);
+        assert_eq!(since, 5);
+    }
+    #[test]
+    fn kmsg_reports_overwritten_records() {
+        let mut k = fake(&[11, 12]);
+        k.0.push_front(Err(libc::EPIPE));
+        k.0.extend(fake(&[15]).0);
+        let (page, last, cov) = read_kmsg(&mut k, 10, 300, all).unwrap();
+        assert_eq!(page.len(), 3);
+        assert_eq!(last, 15);
+        assert_eq!(cov, Coverage { more: false, lost: 2, overrun: true });
+        // Records at or below the cursor are skipped and are not counted as lost.
+        let (page, _, cov) = read_kmsg(&mut fake(&[9, 10, 11]), 10, 300, all).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(cov.lost, 0);
+    }
     #[test]
     fn scrub_kernel_addresses() {
         assert_eq!(scrub("RIP: 0010:foo+0x1/0x2 ffff8881234567ab and 0xffffffffc0123456 ok"), "RIP: 0010:foo+0x1/0x2 <addr> and <addr> ok");
         assert_eq!(scrub("Bank 5: be00000000800400 IPID 0x000000000000abcd"), "Bank 5: be00000000800400 IPID 0x000000000000abcd");
         assert_eq!(scrub("ünïcode ffff"), "ünïcode ffff");
+        let mask = "a".repeat(4096);
+        assert_eq!(scrub(&mask), mask);
+        assert_eq!(scrub("x ffffABCD12345678 0xFFFF123456789ABC bffff123456789abc"), "x <addr> <addr> bffff123456789abc");
+    }
+    #[test]
+    fn klog_keeps_low_level_hardware_faults_only() {
+        let xid = "NVRM: Xid (PCI:0000:01:00): 69, pid=4242, name=game.exe, Class Error: ChId 0010";
+        for level in [0, 3, 4, 5, 6] { assert!(klog_keeps(level, xid), "Xid at level {level}"); }
+        assert!(klog_keeps(6, "NVRM: GPU0 _kgspIsHeartbeatTimedOut: heartbeat timed out"));
+        // Routine chatter below warning stays out; warning and worse is kept whatever it says.
+        assert!(!klog_keeps(6, "NVRM: loading NVIDIA UNIX Open Kernel Module"));
+        assert!(!klog_keeps(5, "usb 1-1: new high-speed USB device number 2"));
+        assert!(klog_keeps(4, "usb 1-1: new high-speed USB device number 2"));
     }
     #[test]
     fn xid_lines() {
@@ -427,6 +608,27 @@ mod tests {
         assert!(classify("BTRFS info (device nvme0n1p2): using crc32c checksum algorithm").is_none());
         assert!(classify("BTRFS warning (device nvme0n1p2): space cache v1 is being deprecated").is_none());
         assert!(classify("XFS (sda1): Mounting V5 Filesystem").is_none());
+        // Every disk file system the kernel prints errors for, not just ext4 / btrfs / xfs.
+        is("EXT4-fs (sda1): Remounting filesystem read-only", "fs", "critical");
+        is("Aborting journal on device sda1-8.", "fs", "critical");
+        is("JBD2: Detected IO errors while flushing file data on sda1-8", "fs", "critical");
+        is("EXT2-fs error (device sdb1): ext2_check_page: bad entry in directory #2", "fs", "critical");
+        is("BTRFS critical (device dm-0): corrupt leaf: root=5 block=29425664 slot=4", "fs", "critical");
+        is("BTRFS: error (device sda1: state EA) in __btrfs_free_extent:3072: errno=-5 IO failure", "fs", "critical");
+        is("XFS (sda1): Filesystem has been shut down due to log error (0x2).", "fs", "critical");
+        is("XFS (dm-0): metadata I/O error in \"xfs_trans_read_buf_map\" at daddr 0x2 len 1 error 5", "fs", "critical");
+        is("FAT-fs (sdb1): error, fat_get_cluster: invalid cluster chain (i_pos 0)", "fs", "critical");
+        is("exFAT-fs (sdc1): error, invalid access to FAT (entry 0x0000a3c9)", "fs", "critical");
+        is("UDF-fs: error (device sr0): udf_read_tagged: tag checksum failed", "fs", "critical");
+        is("ntfs3(sdb2): ino=5, Looks like your dir is corrupt", "fs", "critical");
+        is("bcachefs (nvme0n1p3): btree node read error at btree extents level 0/1", "fs", "critical");
+        is("SQUASHFS error: Unable to read fragment cache entry [1a2b3c]", "fs", "critical");
+        is("NILFS error (device sda3): nilfs_check_page: bad entry in directory", "fs", "critical");
+        assert!(classify("FAT-fs (sdb1): Volume was not properly unmounted. Some data may be corrupt. Please run fsck.").is_none());
+        assert!(classify("exFAT-fs (sdc1): Volume was not properly unmounted. Some data may be corrupt. Please run fsck.").is_none());
+        assert!(classify("ntfs3(sdb2): Mark volume as dirty due to NTFS errors").is_none());
+        assert!(classify("bcachefs (nvme0n1p3): starting version 1.7: mi_btree_bitmap").is_none());
+        assert!(classify("EXT4-fs (sda1): re-mounted 1234-5678 ro. Quota mode: none.").is_none());
         is("F2FS-fs (nvme0n1p3): checkpoint failed, I/O error", "f2fs", "critical");
         is("F2FS-fs (dm-0): invalid blkaddr: 1234, type: 0", "f2fs", "critical");
         is("F2FS-fs (nvme0n1p3): corruption detected in node", "f2fs", "critical");
@@ -451,6 +653,27 @@ mod tests {
         is("Bluetooth: hci0: command tx timeout", "bluetooth", "warn");
         assert!(classify("Bluetooth: hci0: Device setup in 421 ms").is_none());
         assert!(classify("iwlwifi 0000:02:00.0: associated with 00:11:22:33:44:55").is_none());
+    }
+    #[test]
+    fn ipid_names_the_shared_unit_of_its_own_record() {
+        assert_eq!(ipid_source("[Hardware Error]: IPID: 0x0000009600150f00, Syndrome: 0x0"), Some("umc"));
+        assert_eq!(ipid_source("mce: [Hardware Error]: TSC 0 ADDR 1 SYND 4d000000 IPID 2e00000000"), Some("fabric"));
+        assert_eq!(ipid_source("[Hardware Error]: IPID: 0x0000000103b30400"), Some("smu"));
+        assert_eq!(ipid_source("mce: [Hardware Error]: TSC 0 ADDR 1ffffffe0 SYND 4d000000 IPID 1000b000000000"), None);  // core
+        assert_eq!(ipid_source("usb: IPID 0x0000009600150f00"), None);
+        // Two decoded errors: the memory controller's IPID goes to the second one only.
+        let mut f = FakeKmsg((1u64..).zip([
+            "[Hardware Error]: CPU:0 (1a:44:0) MC1_STATUS[-|CE|MiscV]: 0x9c2040000000011b",
+            "[Hardware Error]: Error Addr: 0x1",
+            "[Hardware Error]: IPID: 0x000100b000000000, Syndrome: 0x0",
+            "[Hardware Error]: CPU:0 (1a:44:0) MC17_STATUS[-|CE|MiscV]: 0x9c2040000000011b",
+            "[Hardware Error]: Error Addr: 0x1",
+            "[Hardware Error]: IPID: 0x0000009600150f00, Syndrome: 0x0",
+        ]).map(|(seq, m)| Ok(format!("4,{seq},1,-;{m}\n"))).collect());
+        let (events, ..) = events_from(&mut f, 0).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].get("source").is_none());
+        assert_eq!(events[1]["source"], "umc");
     }
     #[test]
     fn mce_metadata_is_evidence_not_guesswork() {

@@ -26,6 +26,8 @@
 # Installed layout (PREFIX=/usr):
 #   /usr/bin/ryzen-curve-optimizer                                     GUI (0755 root:root)
 #   /usr/lib/ryzen-curve-optimizer/ryzen-curve-optimizer-helper        root helper (0755 root:root)
+#   /usr/lib/ryzen-curve-optimizer/{health-reader,rco-pin-helper}       kernel-log reader, PIN helper
+#   /usr/bin/ryzen-cpustress                                           CPU test (runs as the user)
 #   /usr/share/ryzen-curve-optimizer/icon.png
 #   /usr/share/applications/ryzen-curve-optimizer.desktop
 #   /usr/share/icons/hicolor/128x128/apps/ryzen-curve-optimizer.png
@@ -47,6 +49,7 @@ set -euo pipefail
 APP_ID="ryzen-curve-optimizer"
 HELPER_NAME="ryzen-curve-optimizer-helper"
 HEALTH_NAME="health-reader"   # read-only kernel-log reader CO Search calls through pkexec
+PIN_NAME="rco-pin-helper"
 POLICY_NAME="com.ryzencurveoptimizer.policy"
 ACTION_ID="com.ryzencurveoptimizer.set-curve"
 RULES_NAME="49-ryzen-curve-optimizer.rules"
@@ -63,7 +66,7 @@ for a in "$@"; do
         --no-harden) HARDEN=0 ;;
         --security-level=*) SECLEVEL="${a#*=}" ;;
         --admin-group=*) ADMIN_GROUPS="${a#*=}" ;;
-        -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
         *) echo "unknown option: $a" >&2; exit 2 ;;
     esac
 done
@@ -85,6 +88,7 @@ RULES_DIR="$DESTDIR$POLKIT_RULESDIR"
 # system (never DESTDIR-prefixed).
 HELPER_RUNTIME_PATH="$PREFIX/lib/$APP_ID/$HELPER_NAME"
 HEALTH_RUNTIME_PATH="$PREFIX/lib/$APP_ID/$HEALTH_NAME"
+PIN_RUNTIME_PATH="$PREFIX/lib/$APP_ID/$PIN_NAME"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -148,6 +152,7 @@ as_user() { if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then sudo -u "$S
 # ── Build ─────────────────────────────────────────────────────────────
 BUILT_HELPER="target/release/$HELPER_NAME"
 BUILT_HEALTH="target/release/$HEALTH_NAME"
+BUILT_PIN="target/release/$PIN_NAME"
 BUILT_GUI="gui/build/$APP_ID"
 if [ "$BUILD" -eq 1 ]; then
     for t in cmake g++; do command -v "$t" >/dev/null 2>&1 || die "$t not found (needed to build the GUI)"; done
@@ -163,6 +168,7 @@ if [ "$BUILD" -eq 1 ]; then
 fi
 [ -x "$BUILT_HELPER" ] || die "$BUILT_HELPER not built (run without --no-build)"
 [ -x "$BUILT_HEALTH" ] || die "$BUILT_HEALTH not built (run without --no-build)"
+[ -x "$BUILT_PIN" ]    || die "$BUILT_PIN not built (run without --no-build)"
 [ -x "$BUILT_GUI" ]    || die "$BUILT_GUI not built (run without --no-build)"
 BUILT_CPUSTRESS="target/release/ryzen-cpustress"
 [ -x "$BUILT_CPUSTRESS" ] || die "$BUILT_CPUSTRESS not built (run without --no-build)"
@@ -229,6 +235,8 @@ install "${own[@]}" -m 0755 "$BUILT_HELPER" "$LIB_DIR/$HELPER_NAME"
 # it a search cannot start, because an unreadable log is never counted as a clean trial.
 info "Installing kernel-log reader: $HEALTH_RUNTIME_PATH"
 install "${own[@]}" -m 0755 "$BUILT_HEALTH" "$LIB_DIR/$HEALTH_NAME"
+info "Installing PIN helper: $PIN_RUNTIME_PATH"
+install "${own[@]}" -m 0755 "$BUILT_PIN" "$LIB_DIR/$PIN_NAME"
 
 info "Installing icons and desktop entry"
 install -d "${own[@]}" -m 0755 "$SHARE_DIR" "$APPS_DIR" "$ICON_DIR/128x128/apps" "$ICON_DIR/scalable/apps"
@@ -249,7 +257,8 @@ install "${own[@]}" -m 0644 "$POLICY_NAME" "$POLICY_DIR/$POLICY_NAME"
 # The annotation ships with the /usr default; rewrite it to where the helper actually landed.
 # If this path and the pkexec argv ever disagree, the action silently stops being enforced.
 # One action per program: each is matched on its own file name.
-for pair in "$HELPER_NAME:$HELPER_RUNTIME_PATH" "$HEALTH_NAME:$HEALTH_RUNTIME_PATH"; do
+for pair in "$HELPER_NAME:$HELPER_RUNTIME_PATH" "$HEALTH_NAME:$HEALTH_RUNTIME_PATH" \
+            "$PIN_NAME:$PIN_RUNTIME_PATH"; do
     sed -i \
         "s#<annotate key=\"org.freedesktop.policykit.exec.path\">[^<]*/${pair%%:*}</annotate>#<annotate key=\"org.freedesktop.policykit.exec.path\">${pair#*:}</annotate>#" \
         "$POLICY_DIR/$POLICY_NAME"
@@ -257,8 +266,8 @@ for pair in "$HELPER_NAME:$HELPER_RUNTIME_PATH" "$HEALTH_NAME:$HEALTH_RUNTIME_PA
 done
 
 info "Installing polkit rules (security level $SECLEVEL, administrators: ${ADMIN_GROUPS:-none}): $POLKIT_RULESDIR/$RULES_NAME"
-sed -e "s|@HELPER@|$HELPER_RUNTIME_PATH|g" -e "s|@HEALTH@|$HEALTH_RUNTIME_PATH|g" -e "s|@SECLEVEL@|$SECLEVEL|g" \
-    -e "s|@ADMIN_GROUPS@|$ADMIN_GROUPS_JS|g" "$RULES_NAME" > "$RULES_DIR/$RULES_NAME"
+sed -e "s|@HELPER@|$HELPER_RUNTIME_PATH|g" -e "s|@HEALTH@|$HEALTH_RUNTIME_PATH|g" -e "s|@PIN_HELPER@|$PIN_RUNTIME_PATH|g" \
+    -e "s|@SECLEVEL@|$SECLEVEL|g" -e "s|@ADMIN_GROUPS@|$ADMIN_GROUPS_JS|g" "$RULES_NAME" > "$RULES_DIR/$RULES_NAME"
 chmod 0644 "$RULES_DIR/$RULES_NAME"
 [ -n "$DESTDIR" ] || chown root:root "$RULES_DIR/$RULES_NAME"
 

@@ -20,15 +20,28 @@ namespace cpustress {
 
 enum class Mode { PerCore, AllCore };
 enum class Verdict { Pass, Fail, Incomplete };
+enum class PresetApply { Rejected, Shared, Partial, Applied };
+
+// Shared and partial replies still require releasing the game session.
+PresetApply presetApply(const QJsonObject &reply);
 
 constexpr int KEEP = 50;
 constexpr int MAX_CYCLES = 10;
+
+/// Every load the CPU test offers, in the order of its list: our own, then ZenSMU's (int ... mem).
+const QStringList &allLoads();
+/// One thread that jumps between the cores: per-core mode only, one duration for the whole run.
+inline bool hops(const QString &load) { return load == QLatin1String("hop"); }
+/// The load has its own fixed idle / load pattern and takes neither --transitions nor rounds.
+inline bool ownSchedule(const QString &load) { return hops(load) || load == QLatin1String("co"); }
+/// The load works in RAM: a wrong result can come from the memory settings.
+inline bool usesRam(const QString &load) { return load == QLatin1String("fftram") || load == QLatin1String("mem"); }
 
 QString modeName(Mode m);  // "percore" / "allcore": the tool's argument and the record's value
 
 struct Info {
     QList<QList<int>> cores;  // logical CPUs of each physical core, the first one is what the per-core test loads
-    QStringList loads;        // of "sse", "avx2", "avx512": the ones this CPU can run
+    QStringList loads;        // of allLoads(): the ones this CPU can run
 };
 Info parseInfo(const QByteArray &infoJson);
 
@@ -36,7 +49,8 @@ struct Plan {
     QStringList args;
     QString error;  // "load" or "seconds": not startable; args empty
 };
-/// `seconds`: per core (PerCore) or for the whole run (AllCore). `cycles` is PerCore only.
+/// `seconds`: per core (PerCore) or for the whole run (AllCore, hops()). `cycles` is PerCore only. "co" runs in
+/// cycles of a minute, so its `seconds` are whole minutes; ownSchedule() loads ignore `transitions` and `cycles`.
 Plan plan(Mode m, const QString &load, int seconds, bool transitions, int cycles = 1);
 
 /// What the output said so far, fed line by line.
@@ -67,6 +81,9 @@ QString verdictName(Verdict v);
 QString profileHash(const QByteArray &profileFile);
 /// The newest finished test (pass / fail / crashed) of this profile with this content, or {} when none.
 QJsonObject verification(const QJsonArray &all, const QString &profile, const QString &hash);
+/// A failed test whose wrong results can come from the RAM as well as the core: a usesRam() load, and no machine
+/// check or lockup during the run.
+bool ramSuspect(const QJsonObject &record);
 
 QString stateFile();
 QJsonArray load();

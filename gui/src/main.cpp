@@ -4,12 +4,17 @@
 //   ryzen-curve-optimizer            open the window
 //   ryzen-curve-optimizer --detect   print the detected CCD topology (JSON), no GUI
 //   ryzen-curve-optimizer --version
+#include "cosearchdialog.h"
 #include "cpustressbox.h"
+#include "i18n.h"
+#include "operationevents.h"
 #include "privileged.h"
 #include "ryzentab.h"
 #include "theme.h"
+#include "unlock.h"
 
 #include <QApplication>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QEvent>
@@ -22,13 +27,20 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QMenu>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPixmap>
+#include <QSocketNotifier>
 #include <QTabWidget>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWidget>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <unistd.h>
 #include <vector>
 
@@ -80,7 +92,28 @@ static QJsonObject topologyJson() {
     return {{"ccd_count", l.ccdCount}, {"slots_per_ccd", 8}, {"ccds", ccds}};
 }
 
+/// A padlock, open or closed, in the palette's colours.
+static QIcon lockIcon(bool unlocked) {
+    QPixmap px(44, 44);
+    px.setDevicePixelRatio(2.0);
+    px.fill(Qt::transparent);
+    QPainter p(&px);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QColor color(QLatin1String(unlocked ? theme::OK : theme::ACCENT));
+    p.setPen(QPen(color, 1.8, Qt::SolidLine, Qt::RoundCap));
+    p.drawArc(QRectF(7, 3, 8, 8), 0, 180 * 16);
+    p.drawLine(QPointF(7, 7), QPointF(7, 10));
+    if (!unlocked) p.drawLine(QPointF(15, 7), QPointF(15, 10));
+    p.setPen(Qt::NoPen);
+    p.setBrush(color);
+    p.drawRoundedRect(QRectF(4, 10, 14, 10), 2.5, 2.5);
+    p.setBrush(QColor(QLatin1String(theme::BG1)));
+    p.drawEllipse(QPointF(11, 15), 1.5, 1.5);
+    return QIcon(px);
+}
+
 class MainWindow : public QWidget {
+    Q_OBJECT
 public:
     MainWindow() {
         setWindowTitle(QStringLiteral("Ryzen Curve Optimizer"));
@@ -91,41 +124,150 @@ public:
         auto *title = new QLabel(QStringLiteral("Ryzen Curve Optimizer"));
         title->setProperty("role", "title");
         auto *headRow = new QHBoxLayout;
+        headRow->setSpacing(theme::GAP_S);
         headRow->addWidget(title, 1);
-        auto *themeBox = new QComboBox;
-        themeBox->setToolTip("Colour theme. Applied by restarting the app (a few seconds).");
-        for (const auto &[id, name] : theme::themes()) themeBox->addItem(name, id);
-        themeBox->setCurrentIndex(std::max(0, themeBox->findData(theme::currentTheme())));
-        connect(themeBox, &QComboBox::activated, this, [this, themeBox](int i) {
-            const QString id = themeBox->itemData(i).toString();
-            if (id == theme::currentTheme()) return;
-            if (!theme::saveTheme(id)) {
-                QMessageBox::warning(this, "Theme", "Could not save the theme choice.");
-                return;
-            }
-            if (QMessageBox::question(this, "Theme", "Restart now to apply " + themeBox->itemText(i) + "?") == QMessageBox::Yes)
-                theme::requestRestart();
-        });
-        auto *themeLabel = new QLabel(QStringLiteral("Theme"));
-        themeLabel->setProperty("role", "muted");
-        headRow->addWidget(themeLabel, 0, Qt::AlignVCenter);
-        headRow->addWidget(themeBox, 0, Qt::AlignVCenter);
+        const auto caption = [headRow](const QString &text) {
+            auto *label = new QLabel(text);
+            label->setProperty("role", "muted");
+            headRow->addWidget(label, 0, Qt::AlignVCenter);
+        };
+        caption(tr("Language"));
+        headRow->addWidget(languageBox(), 0, Qt::AlignVCenter);
+        caption(tr("Theme"));
+        headRow->addWidget(themeBox(), 0, Qt::AlignVCenter);
+        headRow->addWidget(lockButton(), 0, Qt::AlignVCenter);
         root->addLayout(headRow);
 
         auto *tabs = new QTabWidget;
-        auto *ryzen = new RyzenTab;
-        auto *stress = new CpuStressBox([ryzen] { return !ryzen->operationActive(); });
-        const int curveIndex = tabs->addTab(ryzen, tr("Ryzen Curve"));
-        tabs->addTab(stress, tr("CPU Test"));
-        connect(stress, &CpuStressBox::runningChanged, this, [tabs, ryzen, curveIndex, themeBox](bool running) {
-            tabs->setTabEnabled(curveIndex, !running);
-            themeBox->setEnabled(!running);
-            if (!running) ryzen->updateVerified();
+        ryzen_ = new RyzenTab;
+        stress_ = new CpuStressBox([this] { return !ryzen_->operationActive() && !ryzen_->trialActive(); });
+        const int curveIndex = tabs->addTab(ryzen_, tr("Ryzen Curve"));
+        const int stressIndex = tabs->addTab(stress_, tr("CPU Test"));
+        // A curve write during the CPU test, or a second load during CO Search, would falsify the result.
+        connect(&operations::events(), &operations::Events::changed, this, [this, tabs, curveIndex, stressIndex] {
+            const bool testing = stress_->operationActive();
+            if (tabs->isTabEnabled(curveIndex) == testing) {
+                tabs->setTabEnabled(curveIndex, !testing);
+                if (!testing) ryzen_->updateVerified();
+            }
+            tabs->setTabEnabled(stressIndex, !privileged::coSearchActive());
         });
         root->addWidget(tabs, 1);
-        resize(980, 720);
+        resize(1200, 760);
     }
+
+    /// CO Search ends in an orderly reset first; false while it still runs.
+    bool prepareForSignalExit() {
+        bool ready = true;
+        for (auto *dialog : findChildren<CoSearchDialog *>())
+            if (!dialog->prepareForShutdown()) ready = false;
+        return ready;
+    }
+
+protected:
+    void closeEvent(QCloseEvent *e) override {
+        QStringList active = privileged::activeOperations();
+        if (stress_->operationActive()) active << tr("CPU Test");
+        if (ryzen_->trialActive()) active << tr("Curve trial");
+        if (!active.isEmpty()) {
+            QMessageBox::information(this, tr("Exit deferred"), tr("Finish the active operations before exiting Ryzen Curve Optimizer.")
+                                     + QStringLiteral("\n\n") + active.join(QLatin1Char('\n')));
+            e->ignore();
+            return;
+        }
+        unlock::Manager::instance().lock();
+        QWidget::closeEvent(e);
+    }
+
+private:
+    QComboBox *languageBox() {
+        auto *box = new QComboBox;
+        box->setToolTip(tr("Interface language. Applied by restarting the app."));
+        for (const auto &[id, name] : i18n::languages()) box->addItem(id == QLatin1String("auto") ? tr("Auto") : name, id);
+        box->setCurrentIndex(std::max(0, box->findData(i18n::choice())));
+        connect(box, &QComboBox::activated, this, [this, box](int i) {
+            const QString id = box->itemData(i).toString();
+            if (id == i18n::choice()) return;
+            if (!i18n::saveChoice(id)) {
+                QMessageBox::warning(this, tr("Language"), tr("Could not save the language choice."));
+                return;
+            }
+            if (QMessageBox::question(this, tr("Language"), tr("Restart now to apply the language?")) == QMessageBox::Yes)
+                theme::requestRestart();
+        });
+        return box;
+    }
+
+    QComboBox *themeBox() {
+        auto *box = new QComboBox;
+        box->setToolTip(tr("Colour theme."));
+        for (const auto &[id, name] : theme::themes()) box->addItem(theme::themePreviewIcon(id), name, id);
+        box->setCurrentIndex(std::max(0, box->findData(theme::currentTheme())));
+        connect(box, &QComboBox::activated, this, [this, box](int i) {
+            if (theme::applyLivePreference(*qApp, box->itemData(i).toString())) return;
+            box->setCurrentIndex(std::max(0, box->findData(theme::currentTheme())));
+            QMessageBox::warning(this, tr("Theme"), tr("Could not save the theme choice."));
+        });
+        return box;
+    }
+
+    /// Writing new values requires an explicit unlock from this button.
+    QToolButton *lockButton() {
+        auto *button = new QToolButton;
+        button->setObjectName(QStringLiteral("lockButton"));
+        button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        button->setIconSize(QSize(22, 22));
+        button->setPopupMode(QToolButton::MenuButtonPopup);
+        auto *menu = new QMenu(button);
+        menu->addAction(tr("Set or change unlock PIN…"), this, [this] { unlock::Manager::instance().changePin(this); });
+        button->setMenu(menu);
+        const auto show = [button](bool on) {
+            button->setIcon(lockIcon(on));
+            button->setText(on ? tr("Unlocked") : tr("Locked"));
+            button->setToolTip((on ? tr("New values can be written. Click to lock. The window locks when closed or after 10 minutes without input.")
+                                   : tr("Writing new values (curves and power limits) needs the PIN. Click to unlock."))
+                               + QStringLiteral("\n") + tr("Set or change the PIN: the arrow next to this button."));
+        };
+        theme::bindPresentation(button, [show] { show(unlock::Manager::instance().unlocked()); });
+        connect(&unlock::Manager::instance(), &unlock::Manager::changed, button, show);
+        connect(button, &QToolButton::clicked, this, [this] {
+            auto &m = unlock::Manager::instance();
+            if (m.unlocked()) m.lock(); else m.requestUnlock(this);
+        });
+        return button;
+    }
+
+    RyzenTab *ryzen_ = nullptr;
+    CpuStressBox *stress_ = nullptr;
 };
+
+// SIGTERM (shutdown, `kill`), SIGHUP (terminal/session gone) and SIGINT end CO Search with its reset
+// instead of ending the process on the spot. Self-pipe: the handler only writes a byte.
+static int g_sigPipe[2] = {-1, -1};
+static void onQuitSignal(int) {
+    const char c = 1;
+    [[maybe_unused]] const auto n = ::write(g_sigPipe[1], &c, 1);
+}
+static void installQuitSignals(QCoreApplication &app, MainWindow &window) {
+    if (::pipe2(g_sigPipe, O_CLOEXEC | O_NONBLOCK) != 0) return;
+    auto *sn = new QSocketNotifier(g_sigPipe[0], QSocketNotifier::Read, &app);
+    QObject::connect(sn, &QSocketNotifier::activated, &window, [&app, &window, sn] {
+        char buf[16];
+        while (::read(g_sigPipe[0], buf, sizeof buf) > 0) {}
+        sn->setEnabled(false);
+        const auto finish = [&app, &window] {
+            if (window.prepareForSignalExit()) app.quit();
+        };
+        // Start listening before the first cancellation can change operation state.
+        QObject::connect(&operations::events(), &operations::Events::changed, &window, finish, Qt::QueuedConnection);
+        finish();
+    });
+    struct sigaction sa {};
+    sa.sa_handler = onQuitSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    for (int s : {SIGTERM, SIGHUP, SIGINT}) ::sigaction(s, &sa, nullptr);
+}
 
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
@@ -152,6 +294,8 @@ int main(int argc, char **argv) {
         std::fputs("ryzen-curve-optimizer: another instance is running or the state directory is unavailable.\n", stderr);
         return 1;
     }
+    unlock::sealProcess();
+    i18n::install(app);  // before any widget or dialog text exists
     theme::load();  // palette tokens first: every widget reads them while it is built
     app.setWindowIcon(QIcon::fromTheme(QStringLiteral("ryzen-curve-optimizer"), QIcon(QStringLiteral(":/icon.svg"))));
     app.installEventFilter(new NoComboWheel(&app));  // deliberate, see NoComboWheel — keep it
@@ -159,11 +303,12 @@ int main(int argc, char **argv) {
     theme::applyBase(app);
     MainWindow win;
     theme::applySheet(app);  // after the build: see theme.h
+    installQuitSignals(app, win);
     win.show();
 
     const int rc = app.exec();
     if (!theme::restartRequested()) return rc;
-    // Theme change: start again in place.
+    // Language change: start again in place.
     lock.unlock();
     std::vector<char *> av(argv, argv + argc);
     av.push_back(nullptr);
@@ -171,3 +316,5 @@ int main(int argc, char **argv) {
     std::perror("ryzen-curve-optimizer: restart failed");
     return rc;
 }
+
+#include "main.moc"

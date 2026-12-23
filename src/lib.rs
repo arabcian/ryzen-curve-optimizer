@@ -4,23 +4,30 @@
 //! on stdout, exit 0 on success / 1 on failure. Nothing from argv or the environment
 //! is ever trusted.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
+pub mod aod_inventory;
+pub mod calctx;
 pub mod health;
+pub mod machine;
 pub mod ocjournal;
 pub mod pmtable;
 pub mod ryzen_mon;
+mod sha256;
 pub mod smu;
 pub mod stream;
+pub mod topology;
+pub mod unlock;
+pub mod wlog;
 
 /// One helper at a time per `name`: an flock on /run/ryzen-curve-optimizer/<name>.lock, waited for
 /// up to 30 s.
 pub fn helper_lock(name: &str) -> Result<std::fs::File, String> {
     use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
     secure_dir("/run/ryzen-curve-optimizer")?;
     let path = format!("/run/ryzen-curve-optimizer/{name}.lock");
     let f = std::fs::OpenOptions::new().create(true).read(true).write(true).mode(0o600)
@@ -80,18 +87,19 @@ pub fn init() {
     }
 }
 
-/// Writes one JSON line to stdout and flushes. Serialized first and handed over in one piece.
+/// Writes one JSON line to stdout with bounded buffering, then flushes.
 pub fn emit(v: &Value) {
-    let mut out = io::stdout().lock();
-    match serde_json::to_vec(v) {
-        Ok(mut buf) => { buf.push(b'\n'); let _ = out.write_all(&buf); }
-        Err(_) => { let _ = writeln!(out, "{v}"); }
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    if serde_json::to_writer(&mut out, v).is_ok() {
+        let _ = out.write_all(b"\n");
     }
     let _ = out.flush();
 }
 
 /// Emits and converts `ok` into a process exit code.
-pub fn finish(v: Value) -> i32 {
+pub fn finish(mut v: Value) -> i32 {
+    // Version handshake: the GUI compares this with its own version (privileged.cpp).
+    if let Some(o) = v.as_object_mut() { o.insert("helper_version".into(), json!(env!("CARGO_PKG_VERSION"))); }
     emit(&v);
     if v.get("ok").and_then(Value::as_bool).unwrap_or(false) { 0 } else { 1 }
 }
@@ -167,6 +175,41 @@ pub fn trusted_path(path: &Path) -> bool {
         dir = d.parent();
     }
     true
+}
+
+pub fn read_trimmed(path: &Path) -> io::Result<String> {
+    Ok(std::fs::read_to_string(path)?.trim().to_owned())
+}
+
+/// Start time of `pid` (clock ticks since boot, /proc/<pid>/stat field 22).
+/// With the pid it identifies one process for its whole life: a recycled pid
+/// has a different start time.
+pub fn proc_start_time(pid: i32) -> Option<u64> {
+    if pid <= 1 { return None; }
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm (field 2) may contain spaces and ')' — fields after the last ')'.
+    let rest = &s[s.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Exclusive advisory lock on an already-open file, released on drop.
+/// Serialises multi-step hardware transactions (MSR mailbox write → read,
+/// acpi_call write → read) between our own helpers and the daemon, which
+/// would otherwise be able to interleave and read each other's replies.
+/// Borrows the file: it cannot be closed (and its number reused) while the lock is held.
+pub struct FdLock<'a>(libc::c_int, std::marker::PhantomData<&'a ()>);
+impl<'a> FdLock<'a> {
+    pub fn exclusive<F: AsRawFd>(f: &'a F) -> io::Result<FdLock<'a>> {
+        let fd = f.as_raw_fd();
+        loop {
+            if unsafe { libc::flock(fd, libc::LOCK_EX) } == 0 { return Ok(FdLock(fd, std::marker::PhantomData)); }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted { return Err(e); }
+        }
+    }
+}
+impl Drop for FdLock<'_> {
+    fn drop(&mut self) { unsafe { libc::flock(self.0, libc::LOCK_UN); } }
 }
 
 // ── kernel modules ─────────────────────────────────────────────────────────

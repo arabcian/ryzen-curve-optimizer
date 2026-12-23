@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QMap>
 #include <QSocketNotifier>
 #include <QTimer>
 #include <fcntl.h>
@@ -14,7 +15,12 @@
 
 namespace pp {
 
+#ifdef RCO_HOME_TEST
+QString testClassDir = QStringLiteral("/sys/class/platform-profile");
+static const QString &CLASS_DIR = testClassDir;
+#else
 static const QString CLASS_DIR = QStringLiteral("/sys/class/platform-profile");
+#endif
 static const QString LEGACY_PROFILE = QStringLiteral("/sys/firmware/acpi/platform_profile");
 static const QString LEGACY_CHOICES = QStringLiteral("/sys/firmware/acpi/platform_profile_choices");
 
@@ -56,8 +62,38 @@ std::optional<QString> readText(const QString &path) {
 
 QString Handler::path() const { return CLASS_DIR + '/' + node + QStringLiteral("/profile"); }
 
+bool tlpManagesProfile(const QString &root) {
+    const QString etc = root + QStringLiteral("/etc"), share = root + QStringLiteral("/usr/share/tlp");
+    if (!QFile::exists(share + QStringLiteral("/defaults.conf")) && !QFile::exists(etc + QStringLiteral("/tlp.conf"))) return false;
+    QStringList files{share + QStringLiteral("/defaults.conf"), etc + QStringLiteral("/tlp.conf")};
+    for (const QString &e : QDir(etc + QStringLiteral("/tlp.d")).entryList({QStringLiteral("*.conf")}, QDir::Files, QDir::Name))
+        files << etc + QStringLiteral("/tlp.d/") + e;
+    QMap<QByteArray, QByteArray> value;  // last assignment wins
+    for (const QString &f : files) {
+        const auto raw = readRaw(f);
+        if (!raw) continue;
+        for (const QByteArray &line : raw->split('\n')) {
+            const QByteArray l = line.trimmed();
+            const int eq = l.indexOf('=');
+            if (l.startsWith('#') || eq <= 0) continue;
+            const QByteArray key = l.left(eq).trimmed();
+            if (key != "PLATFORM_PROFILE_ON_AC" && key != "PLATFORM_PROFILE_ON_BAT" && key != "PLATFORM_PROFILE_ON_SAV" && key != "TLP_ENABLE") continue;
+            QByteArray v = l.mid(eq + 1).trimmed();
+            if (const int h = v.indexOf(" #"); h >= 0) v = v.left(h).trimmed();
+            v.replace('"', "").replace('\'', "");
+            value[key] = v.trimmed();
+        }
+    }
+    // TLP_ENABLE=0 turns TLP off entirely (its udev / boot runs apply nothing).
+    if (value.value("TLP_ENABLE") == "0") return false;
+    value.remove("TLP_ENABLE");
+    for (const QByteArray &v : std::as_const(value))
+        if (!v.isEmpty()) return true;
+    return false;
+}
+
 /// First-generation Custom mode is broken before a known BIOS release on these
-/// boards (same table as the Centurion project (machine.rs) custom_mode_needs_bios;
+/// boards (same table as the Ryzen Curve Optimizer project (machine.rs) custom_mode_needs_bios;
 /// the helper refuses the switch as well).
 static bool customBiosTooOld() {
     static const bool old = [] {
@@ -76,9 +112,15 @@ static bool customBiosTooOld() {
 
 bool Handler::supportsCustom() const {
     if (customBiosTooOld()) return false;
+    // A handler that advertises Custom supports it, whatever its name (some Legion
+    // generations expose it through ideapad_laptop).
     if (choices.contains(QStringLiteral("custom"))) return true;
+    // Otherwise only the Legion / GameZone handlers get Ryzen Curve Optimizer's Custom mode:
+    // ThinkPad, IdeaPad and ITS handlers keep their own profile list.
+    if (name.contains("ideapad",Qt::CaseInsensitive) || name.contains("thinkpad",Qt::CaseInsensitive)
+        || name.compare("its",Qt::CaseInsensitive)==0) return false;
     const QString l = name.toLower();
-    for (const char *h : {"lenovo", "gamezone", "legion", "ideapad"})
+    for (const char *h : {"gamezone", "legion"})
         if (l.contains(QLatin1String(h))) return true;
     return false;
 }

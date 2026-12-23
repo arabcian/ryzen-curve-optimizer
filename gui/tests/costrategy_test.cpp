@@ -6,6 +6,8 @@
 #include <QJsonArray>
 #include <QMap>
 #include <cstdio>
+#include <algorithm>
+#include <optional>
 
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
@@ -55,8 +57,8 @@ static void startAll(Search &s, int v) {
     for (const Core &c : s.cores()) s.setStart(c.ccd, c.slot, v);
 }
 
-/// The final whole-set trial: all-core confirmation or per-core 20-minute verification.
-static bool isFinal(const Trial &t) { return t.what.startsWith("confirmation") || t.what.startsWith("20-minute"); }
+/// The final whole-set trial: all-core confirmation or per-core 30-minute verification.
+static bool isFinal(const Trial &t) { return t.what.startsWith("confirmation") || t.what.startsWith("30-minute"); }
 
 /// Offsets in the simulated CPU's order (by first CPU), whatever order the search tests them in.
 static QMap<int, int> byCpu(const Search &s, const QList<int> &v) {
@@ -67,6 +69,11 @@ static QMap<int, int> byCpu(const Search &s, const QList<int> &v) {
 
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
+    CHECK(!crossedSuspend(-1, 900000000));
+    CHECK(!crossedSuspend(500000000, -1));
+    CHECK(!crossedSuspend(500000000, 499999000));
+    CHECK(!crossedSuspend(500000000, 749999999));
+    CHECK(crossedSuspend(500000000, 750000000));
     const QMap<int, int> stable{{0, -17}, {1, -23}, {2, -30}, {3, -12}, {4, -26}, {5, -9}, {6, -21}, {7, -35}};
 
     // Read-only decision metadata follows the real dispatch, without changing durable snapshots.
@@ -95,6 +102,17 @@ int main(int argc, char **argv) {
             if(forecast) { CHECK(forecast->seconds==seconds); CHECK(forecast->trials==count); CHECK(forecast->tests==tests); }
             const auto terminal=copy.remainingIfPass(false); CHECK(terminal && terminal->seconds==0 && terminal->trials==0);
         }
+    }
+    // An all-core coarse failure leaves a bracket. Probe each point once.
+    {
+        Search s(Mode::AllCore,Level::Fast,-30,cpu(2),Tuning{-5,7,true});
+        for (int expected : {-5,-12,-6,-7,-8}) {
+            const auto probe=s.next();
+            CHECK(probe && probe->allCore==expected);
+            s.report({expected>-8,{}});
+        }
+        const auto confirmation=s.next();
+        CHECK(s.confirming() && confirmation && confirmation->allCore==-7);
     }
     // Test order alternates between CCDs.
     {
@@ -147,6 +165,16 @@ int main(int argc, char **argv) {
         Search s(Mode::PerCore, Level::Fast, limit, cpu(2));
         startAll(s, -15);
         CHECK(s.next()->perCore.first() == std::max(-15, limit));
+    }
+
+    // Recover the single-point boundaries on both sides of a coarse start.
+    {
+        Search s(Mode::PerCore, Level::Fast, -40, cpu(4), Tuning{-5, 7, true});
+        startAll(s, -18);
+        Sim sim{stable};
+        const auto result = runAll(s,sim);
+        CHECK(result.size() == stable.size());
+        if (result.size() == stable.size()) CHECK(byCpu(s,result) == stable);
     }
 
     // Manual starting offset and step; a step change applies to future trials only.
@@ -379,7 +407,7 @@ int main(int argc, char **argv) {
             s.report(sim.run(s, *t));
         }
         CHECK(t.has_value());
-        CHECK(t && t->what.startsWith("20-minute"));
+        CHECK(t && t->what.startsWith("30-minute"));
         CHECK(t->perCore == s.values());
         CHECK(t->seconds() == VERIFY_SECONDS);
     }
@@ -429,7 +457,22 @@ int main(int argc, char **argv) {
         CHECK(d.next()->allCore == -5);  // default start: the previous fixed behaviour
     }
 
-    // The 20-minute verification: whole curve applied; light and heavy parts alternate, power limit twice.
+    // The user's own stress command: split like a command line, never judged on a run that did not test anything.
+    {
+        const auto t = ownTest("sh -c \"cd ~/mprime && ./mprime -t\"", 10);
+        CHECK(t && t->own && t->seconds == 600 && t->args == (QStringList{"sh", "-c", "cd ~/mprime && ./mprime -t"}));
+        CHECK(!ownTest("  ", 10));
+        CHECK(judgeOwn(true, 600000, 0, true, false, false) == OwnResult::Pass);      // ended by Centurion's signal
+        CHECK(judgeOwn(true, 600000, 0, true, true, false) == OwnResult::Fail);       // a wrong result was printed
+        CHECK(judgeOwn(false, 300000, 1, false, false, false) == OwnResult::Fail);
+        CHECK(judgeOwn(false, 300000, 0, false, false, false) == OwnResult::Pass);
+        CHECK(judgeOwn(false, 2000, 0, true, false, false) == OwnResult::Fail);       // died by a signal
+        CHECK(judgeOwn(false, 2000, 127, false, false, false) == OwnResult::Invalid); // wrong command
+        CHECK(judgeOwn(false, 60000, 0, false, false, true) == OwnResult::Invalid);   // only a launcher
+        CHECK(ownErrorIn("[Worker #3] FATAL ERROR: Rounding was 0.5, expected less than 0.4") && !ownErrorIn("Self-test 8K passed!"));
+    }
+
+    // The 30-minute verification: whole curve applied; light and heavy parts alternate, power limit twice, hop.
     for (int n : {1, 2, 3, 4, 6, 8, 16, 17, 18, 25}) {  // 2n cores
         Search s(Mode::PerCore, Level::Fast, -30, cpu(n));
         startAll(s, -10);
@@ -437,7 +480,7 @@ int main(int argc, char **argv) {
         for (const Core &c : s.cores()) sim.stable[c.cpus.first()] = -10;
         std::optional<Trial> t;
         while ((t = s.next()) && !isFinal(*t)) s.report(sim.run(s, *t));
-        CHECK(t && t->what.startsWith("20-minute") && t->perCore == s.values());
+        CHECK(t && t->what.startsWith("30-minute") && t->perCore == s.values());
         if (!t) continue;
         const int cores = 2 * n;
         QStringList firsts;
@@ -445,19 +488,21 @@ int main(int argc, char **argv) {
         CHECK(t->tests[0].args == (QStringList{"percore", "--load", "co", "--cycles", "1", "--kernel", "0", "--seconds", "24", "--cpus", firsts.join(',')}));
         CHECK(t->tests[1].args == (QStringList{"allcore", "--load", "power", "--seconds", "180"}) && t->tests[1].seconds == 180);
         CHECK(t->tests[2].args == (QStringList{"allcore", "--load", "co", "--cycles", "2", "--kernel", "1"}));
-        CHECK(t->tests.last().args.mid(0, 3) == (QStringList{"allcore", "--load", "power"}) && t->tests.last().seconds >= 60);
+        CHECK(t->tests[3].args == (QStringList{"percore", "--load", "hop", "--seconds", "300", "--cpus", firsts.join(',')}) && t->tests[3].seconds == 300);
+        CHECK(t->tests.last().args.mid(0, 3) == (QStringList{"allcore", "--load", "power"}) && t->tests.last().seconds >= 130);
         CHECK(t->tests.last().args.last() == QString::number(t->tests.last().seconds));
-        CHECK(t->seconds() == std::max(VERIFY_SECONDS, cores * 24 + 360));
+        CHECK(t->seconds() == std::max(VERIFY_SECONDS, cores * 24 + 430 + 300));
         for (const Test &x : t->tests) {
             CHECK(x.seconds > 0);
             if (x.args.contains("sse")) CHECK(x.args.contains("--transitions") && x.seconds / cores >= 5);
             const qsizetype c = x.args.indexOf("--cycles");
             if (c >= 0) CHECK(x.args[c + 1].toInt() >= 1 && x.args[c + 1].toInt() <= 100);
         }
-        if (cores == 8) CHECK(t->tests.size() == 6 && t->tests[4].args.contains("sse"));  // room for classic SSE too
-        if (cores == 16) {                                                                // no room for classic SSE
-            CHECK(t->tests.size() == 5 && t->tests[3].seconds == 384 && t->tests[4].seconds == 132);
+        if (cores == 8) CHECK(t->tests.size() == 7 && t->tests[4].seconds == 768 && t->tests[5].seconds == 104 && t->tests[6].seconds == 136);
+        if (cores == 16) {  // one more single-core cycle, 18 s of classic SSE per core, then the power limit
+            CHECK(t->tests.size() == 7 && t->tests[4].seconds == 384 && t->tests[5].seconds == 288 && t->tests[6].seconds == 144);
         }
+        if (cores == 50) CHECK(t->tests.size() == 5 && t->seconds() == 50 * 24 + 730);  // over 44 cores: longer than 30 minutes
     }
     {
         // Only undervolted cores are loaded alone; excluded / stock cores are not.
@@ -468,6 +513,17 @@ int main(int argc, char **argv) {
         std::optional<Trial> t;
         while ((t = s.next()) && !isFinal(*t)) s.report(sim.run(s, *t));
         CHECK(t && t->tests[0].args.last() == "0,1");  // CPU 2 (stable 0) and CPU 3 (excluded) at stock
+        CHECK(t && t->tests[3].args.contains("hop") && t->tests[3].args.last() == "0,1");
+    }
+    {
+        // One undervolted core: nothing to hop between; its time goes to the other parts.
+        Search s(Mode::PerCore, Level::Fast, -30, cpu(2));
+        startAll(s, -10);
+        Sim sim{{{0, -10}, {1, 0}, {2, 0}, {3, 0}}};
+        std::optional<Trial> t;
+        while ((t = s.next()) && !isFinal(*t)) s.report(sim.run(s, *t));
+        CHECK(t && t->seconds() == VERIFY_SECONDS);
+        for (const Test &x : t ? t->tests : QList<Test>{}) CHECK(!x.args.contains("hop"));
     }
 
     // Per-core: each core goes down to its own threshold, never past the limit.
@@ -795,6 +851,52 @@ int main(int argc, char **argv) {
         CHECK(per.exclude(first.ccd, first.slot));
         CHECK(!per.startVerification({-1, 0}));
         CHECK(per.startVerification({0, -1}));
+    }
+    // Review ada3751 (item 40): all-core refinement with selectable step. A trial passes when the
+    // offset is at or above `stable`. The sequence of probes and the confirmed value are checked.
+    {
+        auto walk = [](Tuning t, int limit, int stable, QList<int> &seq) -> std::optional<int> {
+            Search s(Mode::AllCore, Level::Fast, limit, cpu(2), t);
+            for (int guard = 0; guard < 80; ++guard) {
+                const auto probe = s.next();
+                if (!probe) return std::nullopt;
+                if (s.confirming()) return probe->allCore;
+                if (!probe->allCore) return std::nullopt;
+                seq << *probe->allCore;
+                CHECK(*probe->allCore >= limit && *probe->allCore <= -1);
+                s.report({*probe->allCore >= stable, {}});
+            }
+            return std::nullopt;
+        };
+        QList<int> seq;
+        // Step 1: one point at a time from the start.
+        CHECK(walk(Tuning{-5, 1, true}, -30, -9, seq) == -9);
+        CHECK((seq == QList<int>{-5, -6, -7, -8, -9, -10}));
+        // Step 2: -9 fails, the bracket (-9, -7) leaves only -8.
+        seq.clear();
+        CHECK(walk(Tuning{-5, 2, true}, -30, -8, seq) == -8);
+        CHECK((seq == QList<int>{-5, -7, -9, -8}));
+        // Step 10: coarse until the failure at -25, then each point inside (-25, -15).
+        seq.clear();
+        CHECK(walk(Tuning{-5, 10, true}, -30, -20, seq) == -20);
+        CHECK((seq == QList<int>{-5, -15, -25, -16, -17, -18, -19, -20, -21}));
+        // The first step fails: climb towards stock one point at a time.
+        seq.clear();
+        CHECK(walk(Tuning{-5, 7, true}, -30, -3, seq) == -3);
+        CHECK((seq == QList<int>{-5, -1, -2, -3, -4}));
+        // The first step fails at every value: no confirmation, curve stays at stock.
+        seq.clear();
+        CHECK(!walk(Tuning{-5, 7, true}, -30, 0, seq).has_value());
+        CHECK(seq.size() == 2 && seq.first() == -5 && seq.last() == -1);
+        // Lower bound: a stride past the limit never goes below the limit.
+        seq.clear();
+        CHECK(walk(Tuning{-5, 7, true}, -10, -50, seq) == -10);
+        CHECK(!seq.isEmpty() && *std::min_element(seq.begin(), seq.end()) == -10);
+        // Refine off keeps the original walk (steps of 5, then 1) whatever the step field says.
+        QList<int> a, b;
+        CHECK(walk(Tuning{-5, 7, false}, -30, -12, a) == -12);
+        CHECK(walk(Tuning{-5, 1, false}, -30, -12, b) == -12);
+        CHECK(a == b && (a == QList<int>{-5, -10, -15, -11, -12, -13}));
     }
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     std::puts("costrategy: all checks passed");

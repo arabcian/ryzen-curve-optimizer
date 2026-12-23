@@ -3,8 +3,9 @@
 <img width="1456" height="901" alt="Screenshot_20261025_012625" src="https://github.com/user-attachments/assets/41ec87eb-a119-4b95-af9d-52ae6fdaa3e9" />
 
 A small, standalone applet for tuning the AMD Ryzen Curve Optimizer on
-Zen3/Zen4/Zen5 mobile and Dragon/Fire Range CPUs: a Qt6 GUI with 21 colour
-themes, and a Rust root helper that talks to the CPU's SMU directly (no
+Zen3/Zen4/Zen5 mobile and Dragon/Fire Range CPUs, with Curve Shaper, iGPU CO,
+PBO and mobile power limits where the CPU has them: a Qt6 GUI with 21 colour
+themes in English and Turkish, and a Rust root helper that talks to the CPU's SMU directly (no
 `ryzenadj` needed).
 
 ![icon](icon.png)
@@ -90,6 +91,15 @@ explains this.
   final full-curve verification. It starts only from a recorded stock state, journals every trial,
   survives reboots (crash guards per physical core, resume / recovery), supports manual tuning, and
   keeps a result archive with evidence and insights. See `docs/CO_SEARCH_*.md`.
+- **Live offsets**: on CPUs with a verified query command the active offsets are read back from the SMU
+  and shown beside the targets.
+- **Curve Shaper / PBO**: live values and 30-second trials of Curve Shaper, iGPU CO, PPT, TDC, EDC, STAPM, Tctl, Fmax
+  and Scalar, with automatic rollback. Which CPU has what, the limits of a trial and the power mode it needs:
+  `docs/RYZEN_TRIALS.md`.
+- **SMU Telemetry** and **Raw PM Table**: power, current, voltage, temperature and per-core readings from the
+  `ryzen_smu` PM table. Known table versions are decoded; every other one can still be watched word by word.
+- **Unlock PIN**: the root helper refuses new values until the window was unlocked with your 4-digit PIN, which you
+  set once with the lock button. Reading, a reset to stock and approved profiles work without it.
 - **CPU stability test** (`ryzen-cpustress`): per-core and all-core work with a known result
   (SSE / AVX2 / AVX-512 / power / CO loads), run as the user; a saved profile shows the result of
   its last test in the profile row. Run manual tests and review their history in the *CPU Test* tab.
@@ -98,7 +108,7 @@ explains this.
   every slot supplies one (otherwise back to stock); curve journal and recorded CO state under
   `/var/lib/ryzen-curve-optimizer` and `/run/ryzen-curve-optimizer`.
 - Profile diff (compare saved profiles), searchable controls, desktop notifications.
-- 21 colour themes (see [Themes](#themes)).
+- 21 colour themes (see [Themes](#themes)); English and Turkish (*Language* in the header, or `RCO_LANG=tr`).
 - An output/log pane showing every applied command and result.
 
 ## Supported CPUs
@@ -144,8 +154,8 @@ protocol is one bounded JSON request on stdin, one JSON line on stdout.
   this family) and is **all-or-nothing**: it starts from stock, stops at the first
   failure, and rolls back, so a failure cannot leave your CPU with a half-applied
   curve.
-- The helper is read-only for everything except the Curve Optimizer message
-  itself; the live monitor reads MSRs read-only and ends when the GUI closes the pipe
+- The helper writes only the Curve Optimizer offsets and, inside a trial or an approved profile, the settings of
+  `docs/RYZEN_TRIALS.md`. Every write is recorded in `/var/log/ryzen-curve-optimizer/writes.log`; the live monitor reads MSRs read-only and ends when the GUI closes the pipe
   (with a 4 h ceiling).
 
 Because `pkexec` already prompts you for authentication before anything runs,
@@ -187,15 +197,25 @@ pinned to the read-only `health-reader`. An administrator at the machine runs it
 password at every level; another local active session enters the administrator password once
 (polkit's cache window), and every other session each time.
 
+The **unlock PIN** is set through a third action, `com.ryzencurveoptimizer.set-pin`, pinned to `rco-pin-helper`:
+the administrator password every time, at every level. The PIN protects against another program in your session
+writing values through a password-free helper (level 1), not against someone who has the administrator password. It
+is stored salted and hashed in `/etc/ryzen-curve-optimizer`. After five wrong PINs each further try has to wait, and
+after too many the PIN is disabled until a new one is set. The unlock lasts until the window closes, stays idle
+for 10 minutes, or you lock it.
+Commands run as root without `pkexec` (`sudo`, your own boot script) are not affected.
+
 ## Requirements
 
 - Linux with `polkit` (for `pkexec`).
 - Qt 6.4+ (Widgets, Svg, DBus) at runtime.
 - To **build**: Rust 1.88+ (`cargo`), `cmake` and a C++20 compiler, plus the
-  Qt6 development packages (Debian/Ubuntu: `qt6-base-dev qt6-svg-dev`).
+  Qt6 development packages (Debian/Ubuntu: `qt6-base-dev qt6-svg-dev`, and `qt6-tools-dev qt6-l10n-tools`
+  for the Turkish translation; without those two the interface is English only).
 - SMU access: the [`ryzen_smu`](https://gitlab.com/leogx9r/ryzen_smu) kernel module
   (>= 0.1.9), required under Secure Boot / kernel lockdown; without lockdown a
   writable `/sys/bus/pci/devices/0000:00:00.0/config` also works.
+- For *Curve Shaper / PBO*, *SMU Telemetry* and *Raw PM Table*: the `ryzen_smu` module, whatever the lockdown state.
 - Optional: the `msr` module for the *VID + power* monitor.
 - A supported AMD Ryzen CPU (see above). It does not work on Intel CPUs.
 
@@ -212,6 +232,8 @@ This builds the helper and the GUI and installs (default `PREFIX=/usr`):
 |---|---|
 | GUI | `/usr/bin/ryzen-curve-optimizer` (0755 root:root) |
 | root helper | `/usr/lib/ryzen-curve-optimizer/ryzen-curve-optimizer-helper` (0755 root:root) |
+| kernel-log reader, PIN helper | `/usr/lib/ryzen-curve-optimizer/health-reader`, `rco-pin-helper` (0755 root:root) |
+| CPU test | `/usr/bin/ryzen-cpustress` |
 | `icon.png` | `/usr/share/ryzen-curve-optimizer/` + hicolor 128x128 |
 | `icon.svg` | `/usr/share/icons/hicolor/scalable/apps/` |
 | `ryzen-curve-optimizer.desktop` | `/usr/share/applications/` |
@@ -285,8 +307,8 @@ every installed file here is named `ryzen-curve-optimizer*` (helper, polkit acti
   SMU lock `/run/lock/access_pci.lock`. `uninstall.sh --purge` keeps `profiles/` while Centurion is
   installed.
 - **Not shared:** the recorded CO state and curve journal (`/run/ryzen-curve-optimizer`,
-  `/var/lib/ryzen-curve-optimizer` here, `/run/centurion` and `/var/lib/centurion` there). The SMU cannot
-  be read back. Standalone CO Search requires a local stock reset when it sees a more recent Centurion
+  `/var/lib/ryzen-curve-optimizer` here, `/run/centurion` and `/var/lib/centurion` there). The kernel cannot
+  tell which app wrote an offset. Standalone CO Search requires a local stock reset when it sees a more recent Centurion
   write record; after the other app applied offsets, CO Search refuses to start until you reset to stock
   from the app you are using. Apply Curve Optimizer offsets from one app at a time.
 
@@ -295,7 +317,7 @@ every installed file here is named `ryzen-curve-optimizer*` (helper, polkit acti
 The look is one source of truth (`gui/src/theme.cpp`): a palette of colour tokens
 (surfaces, borders, text, amber-style accent, ok/warn/danger/info) and one style sheet
 built from them, on top of Fusion. Pick a theme from the **Theme** box in the header; it
-is saved to `~/.config/ryzen-curve-optimizer/gui.ini` and applied by restarting the app.
+is saved to `~/.config/ryzen-curve-optimizer/gui.ini` and applied at once.
 
 Graphite (default), Gruvbox, Tokyo Night, Horizon, Oxocarbon, Monokai Pro, Rosé Pine,
 Kanagawa Dragon, Everforest, Synthwave '84, Crimson, Glacier, Ember, Mocha, Bordeaux,
@@ -311,7 +333,7 @@ its value (see `NoComboWheel` in `gui/src/main.cpp`).
 ```bash
 chmod +x uninstall.sh
 sudo ./uninstall.sh                    # removes everything; keeps saved profiles
-sudo ./uninstall.sh --purge            # also deletes every user's profiles and settings
+sudo ./uninstall.sh --purge            # also deletes every user's profiles and settings, the PIN and the write log
 sudo PREFIX=/usr/local ./uninstall.sh  # match a non-default install
 ```
 
@@ -320,14 +342,15 @@ It also cleans up leftovers from the Python version. `--purge` refuses a home wh
 
 ## Files
 
-- `src/` — the root helper (Rust): `main.rs` protocol and validation, `smu.rs` native SMU
-  mailbox, `ryzen_mon.rs` / `pmtable.rs` read-only monitor, `stream.rs`, `lib.rs` plumbing.
+- `src/` — the root helper (Rust): `main.rs` protocol and validation, `smu.rs` and `smu/` native SMU
+  mailbox, `co/` trials and approved profiles, `unlock.rs` PIN, `ryzen_mon.rs` / `pmtable.rs` read-only monitor, `stream.rs`, `lib.rs` plumbing.
 - `crates/ryzen-cpustress/` — the CPU stability test used by CO Search (runs as the user).
 - `gui/` — the GUI (C++/Qt6): `ryzentab.cpp` main view, `cosearchdialog.cpp` / `costrategy.cpp` /
   `coevidence.cpp` / `coinsights.cpp` CO Search, `cpustress.cpp` test records, `theme.cpp` themes,
+  `ryzenadvanced.cpp` Curve Shaper / PBO, `smutelemetrytab.cpp` telemetry, `unlock.cpp` PIN, `i18n/` translations,
   `privileged.cpp` async `pkexec` runner, `trialbar.cpp` trial apply.
-- `docs/` — CO Search design notes.
-- `com.ryzencurveoptimizer.policy` — polkit action pinned to the helper.
+- `docs/` — CO Search design notes, advanced trials.
+- `com.ryzencurveoptimizer.policy` — polkit actions, each pinned to its helper.
 - `49-ryzen-curve-optimizer.rules` — polkit rules (security level).
 - `ryzen-curve-optimizer.desktop` — application-menu entry.
 - `install.sh` / `uninstall.sh` — installer (with migration) / uninstaller.
@@ -343,5 +366,7 @@ applet was MIT. This applet is independent of the
 project — it uses its own `pkexec` action and its own root helper, and
 does not modify or depend on that project's files. The SMU constants were
 cross-checked against [RyzenAdj](https://github.com/FlyGoat/RyzenAdj); no code is copied from it.
+The Curve Shaper / PBO commands follow [ZenSMU](https://github.com/brauliobo/zensmu) (MIT), and one stress workload
+is adapted from it; see `NOTICE`.
 
 Copyright © 2026 arabcian.

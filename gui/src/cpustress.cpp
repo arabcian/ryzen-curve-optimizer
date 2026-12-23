@@ -11,6 +11,15 @@
 
 namespace cpustress {
 
+PresetApply presetApply(const QJsonObject &reply) {
+    if (reply.value(QStringLiteral("applied")).toBool())
+        return reply.value(QStringLiteral("ok")).toBool() ? PresetApply::Applied : PresetApply::Partial;
+    if (reply.value(QStringLiteral("ok")).toBool()) return PresetApply::Shared;
+    // The game-mode helper only returns a results array after opening a session.
+    if (reply.value(QStringLiteral("results")).isArray()) return PresetApply::Partial;
+    return PresetApply::Rejected;
+}
+
 QString modeName(Mode m) { return m == Mode::PerCore ? QStringLiteral("percore") : QStringLiteral("allcore"); }
 
 static QList<int> ints(const QJsonValue &v) {
@@ -27,16 +36,30 @@ Info parseInfo(const QByteArray &infoJson) {
         if (!cpus.isEmpty()) info.cores.append(cpus);
     }
     const QJsonObject loads = o.value(QStringLiteral("loads")).toObject();
-    for (const char *l : {"sse", "avx2", "avx512", "power"})
-        if (loads.value(QLatin1String(l)).toBool()) info.loads.append(QLatin1String(l));
+    for (const QString &l : allLoads())
+        if (loads.value(l).toBool()) info.loads.append(l);
     return info;
+}
+
+const QStringList &allLoads() {
+    static const QStringList l{QStringLiteral("sse"), QStringLiteral("avx2"), QStringLiteral("avx512"), QStringLiteral("power"),
+                               QStringLiteral("co"), QStringLiteral("hop"), QStringLiteral("fftram"),
+                               QStringLiteral("transient"), QStringLiteral("mixed"), QStringLiteral("int"),
+                               QStringLiteral("fp"), QStringLiteral("cache"), QStringLiteral("mem")};
+    return l;
 }
 
 Plan plan(Mode m, const QString &load, int seconds, bool transitions, int cycles) {
     Plan p;
-    if (!QStringList{QStringLiteral("sse"), QStringLiteral("avx2"), QStringLiteral("avx512"), QStringLiteral("power")}.contains(load)) { p.error = QStringLiteral("load"); return p; }
+    if (!allLoads().contains(load) || (hops(load) && m != Mode::PerCore)) { p.error = QStringLiteral("load"); return p; }
     if (seconds < 1 || (m == Mode::PerCore && (cycles < 1 || cycles > MAX_CYCLES))) { p.error = QStringLiteral("seconds"); return p; }
+    if (load == QLatin1String("co")) {
+        if (seconds % 60 || seconds > 100 * 60) { p.error = QStringLiteral("seconds"); return p; }  // the tool takes 1..100 cycles
+        p.args = {modeName(m), QStringLiteral("--load"), load, QStringLiteral("--cycles"), QString::number(seconds / 60)};
+        return p;
+    }
     p.args = {modeName(m), QStringLiteral("--load"), load, QStringLiteral("--seconds"), QString::number(seconds)};
+    if (hops(load)) return p;
     if (m == Mode::PerCore && cycles > 1) p.args << QStringLiteral("--cycles") << QString::number(cycles);
     if (transitions) p.args << QStringLiteral("--transitions");
     return p;
@@ -107,6 +130,11 @@ QJsonObject verification(const QJsonArray &all, const QString &profile, const QS
         if (v == QLatin1String("pass") || v == QLatin1String("fail") || v == QLatin1String("crashed")) return o;
     }
     return {};
+}
+
+bool ramSuspect(const QJsonObject &record) {
+    return record.value(QStringLiteral("verdict")).toString() == QLatin1String("fail")
+        && usesRam(record.value(QStringLiteral("load")).toString()) && record.value(QStringLiteral("faults")).toInt() == 0;
 }
 
 QString stateFile() {

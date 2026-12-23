@@ -10,6 +10,8 @@
 #include "ryzentab.h"
 
 #include <QDialog>
+#include <QCheckBox>
+#include <QDBusUnixFileDescriptor>
 #include <QElapsedTimer>
 #include <QPointer>
 #include <QHash>
@@ -37,7 +39,8 @@ class CoSearchDialog : public QDialog {
     Q_OBJECT
 public:
     explicit CoSearchDialog(QWidget *parent = nullptr);
-    ~CoSearchDialog() override;
+    bool prepareForShutdown();
+    void stopForSafeMode();
     bool operationActive() const { return finalizing_ || running_ || applying_ || resetting_ || sceneApplying_ || preparing_ || recoveryBusy_ || !perfTest_.isNull() || cpuLease_ != 0; }
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -57,33 +60,42 @@ private:
     void measureThroughput(std::function<void(const QHash<int, int> &, int code)> then);
     /// After a finished search: the curve's run (curveRun_) against a stock run made right after the reset.
     void compareThroughput(std::function<void()> then);
+    void updateMeasurementPause();
+    bool deferMeasurement(std::function<void()> resume);
+    void resumeMeasurement();
+    void restartInterruptedTrial();
     void offerResume();
     void beginRecovery();
     void endRecovery();
     void launch();
     void step();
     void runTest();
+    void stopTest(int signal);
     void testOutput();
     void testFinished(int code, bool crashed);
     void validateFaultLog(cosearch::Outcome o);
     void finishTrial(const cosearch::Outcome &o);
     void scanKernel(std::function<void(bool, const QJsonArray &, quint64)> then);
+    bool stopIfSuspended();
     void cancel();
     void reset(const QString &reason);
     void requestStockReset(const QString &reason);
+    std::optional<QString> pendingStockReset_;
     void releaseCpuLease();
     void done(bool resetOk, const QString &reason);
     /// tone: a theme colour (theme::OK, DANGER, ...) for the log line and the status banner; nullptr = neutral.
     void note(const QString &line, const char *tone = nullptr);
     void probeTools(std::function<void(bool)> then);
     bool acAvailable();
+    int ownTestMinutes() const;  ///< length of the user's own test, 0 without one
     void updateEstimate();
     void updateForecast();
     void applyTuning();
     cosearch::Tuning tuning() const;
     void loadSettings();
     void saveSettings() const;
-    bool writeJournal() const;
+    bool writeJournal();
+    std::optional<QByteArray> journalSnapshot_;
     void refreshTable();
     void showAttemptHistory();
     void showSessionArchive();
@@ -106,6 +118,7 @@ private:
     QGridLayout *coreMap_ = nullptr;
     QPlainTextEdit *log_;
     QPushButton *go_, *stop_, *saveResult_, *loadResult_, *verifyBtn_, *guardsBtn_;
+    QPushButton *resume_;
     QProcess *test_ = nullptr;
     QPointer<QProcess> toolProbe_;
     bool preparing_ = false, probeCancelled_ = false, recoveryBusy_ = false, recoveryCancelled_ = false;
@@ -115,6 +128,15 @@ private:
 
     std::optional<cosearch::Search> search_;
     std::optional<cosearch::Trial> trial_;
+    QCheckBox *refine_, *continuous_;
+    QLineEdit *ownCommand_;      // the user's own stress command, run as the user in every verification round
+    QSpinBox *ownMinutes_;
+    qint64 ownGroup_ = 0;        // its process group while it runs
+    bool ownTimeUp_ = false, ownError_ = false;
+    QJsonObject trialSignature_;  // of trial_ as the search chose it, before this dialog adds its own parts
+    QJsonObject initialStock_;
+    QElapsedTimer cleanTime_;
+    int cleanRounds_ = 0;
     int testIndex_ = 0;
     cosearch::Outcome outcome_;
     QByteArray testBuf_;
@@ -122,15 +144,22 @@ private:
     QJsonObject testStartEv_, lastPhaseEv_;
     QJsonObject firstFailure_;  // first wrong result of the running trial (cofirstfailure)
     QString expectedCurve_;              // CurvePage::currentState("cpu") while the trial's offsets are applied
+    QJsonObject expectedCurveRecord_;
     int trialNo_ = 0;
     int hardReboots_ = 0;              // suspected reboots in this search, shown when resuming
     bool cleanExit_ = false;           // application quit with a confirmed stock reset: the pending trial is repeated, not failed
     std::optional<cosearch::Trial> replay_;  // resume after a clean exit: run this in-flight trial again instead of next()
 
     std::uint64_t cpuLease_ = 0; // retained until stock reset/throughput actually exits
+    QDBusUnixFileDescriptor sleepInhibitor_;
+    bool pausedMeasurement_ = false, restoringProfile_ = false, safeModeRequested_ = false;
+    std::function<void()> resumeWork_;
+    QString measurementProfile_;
     bool running_ = false, abort_ = false, applying_ = false, resetting_ = false, finished_ = false;
     bool sceneApplying_ = false, quitting_ = false, finalizing_ = false;
-    qint64 testStart_ = 0, testDeadline_ = 0;
+    bool suspendInterrupted_ = false;
+    qint64 suspendBaselineNs_ = -1;
+    qint64 testStart_ = 0, testDeadlineBootMs_ = 0;
     quint64 kmsgSeq_ = 0;
     QHash<QString, QString> mceBefore_;
     QString startScene_, priorScene_, bootId_;

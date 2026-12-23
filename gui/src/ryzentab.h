@@ -11,12 +11,17 @@
 #include <optional>
 
 class QButtonGroup;
+class QBoxLayout;
 class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
+class QProgressBar;
+namespace livetiles { class Sparkline; }
+class QTabWidget;
 class QPushButton;
+class QFile;
 class QScrollArea;
 
 namespace ryzen {
@@ -34,6 +39,21 @@ Layout detect();
 /// Empty when each core's list position is its SMU slot (CO Search relies on it); else why it is not.
 QString slotMappingProblem(const Layout &layout);
 QString profilesDir();
+inline constexpr int ExtremeThreshold = -35;
+/// The most negative CO offset ryzen-curve-optimizer-helper accepts for a CPU (crates/ryzen-curve-optimizer-helpers/src/smu.rs, `detect` and
+/// `SPECS`): -30 on Zen 3/3+ (Cezanne family 0x19 model 80, Rembrandt models 64/68), -50 on every other family.
+constexpr int coFloorFor(int family, int model) {
+    return family == 0x19 && (model == 80 || model == 64 || model == 68) ? -30 : -50;
+}
+/// coFloorFor() for this CPU (/proc/cpuinfo, read once).
+int coFloor();
+/// Whether ryzen-curve-optimizer-helper takes per-core offsets on a CPU (smu.rs, `per_core`): not on Strix Point, Krackan and Strix Halo.
+constexpr bool perCoreSupportedFor(int family, int model) {
+    return !(family == 0x1A && (model == 32 || model == 36 || model == 96 || model == 112));
+}
+/// perCoreSupportedFor() for this CPU.
+bool perCoreSupported();
+bool confirmExtreme(QWidget *parent, int mostNegative);
 }
 
 class TrialBar;
@@ -42,8 +62,10 @@ class RyzenTab : public QWidget {
 public:
     explicit RyzenTab(QWidget *parent = nullptr);
     ~RyzenTab() override;
-    bool operationActive() const;
+    bool operationActive() const { return busy_; }
+    bool trialActive() const;
     void updateVerified();
+    void refreshAdvanced();
 
     QStringList savedProfileNames() const;
     /// Load + apply in one step (tray). All-core then per-core, chained.
@@ -54,9 +76,17 @@ protected:
     void showEvent(QShowEvent *e) override;
     void hideEvent(QHideEvent *e) override;
     void changeEvent(QEvent *e) override;
+    void resizeEvent(QResizeEvent *e) override;
 
 private:
+    void updateCurveMonitor();
+    void ensureCores();
     void fitCoreScroll();
+    void fitOffsetRow();
+    QWidget *curveControls_;
+    QBoxLayout *offsetRow_ = nullptr, *telemetryRows_ = nullptr;
+    QTabWidget *pages_ = nullptr;
+    QWidget *profileHost_ = nullptr, *offsetHint_ = nullptr;
     QScrollArea *coreScroll_ = nullptr;
     QWidget *coreGrid_ = nullptr;
     struct Slot {
@@ -77,14 +107,25 @@ private:
     void setCoreMode(bool allCcds);
     void fillCcd(int ccd);
     void clearCores();
-    bool applyAllCore(std::function<void()> then = {});
-    bool applyPerCore(std::function<void()> then = {});
-    void runOp(const QString &op, const QJsonObject &params, std::function<void()> then = {});
+    bool applyAllCore(std::function<void()> then = {}, bool preview = false);
+    bool applyPerCore(std::function<void()> then = {}, bool preview = false);
+    bool runOp(const QString &op, const QJsonObject &params, std::function<void()> then = {}, bool preview = false);
     void setBusy(bool b);
+    void refreshWriteButtons();
+    void updateCoreNote();
+    void refreshRecordButton();
+    /// `fieldsMatch`: the fields that count still show the active curve.
+    void curveChanged(bool fieldsMatch);
     void log(const QString &msg, const QString &level = "info");
+    void requestLiveOffsets();
+    void refreshLiveOffsets();
+    /// The fields still show the last live read: no CO write (co-state.json) and no suspend since.
+    bool liveOffsetsCurrent() const;
+    void trackOffsetEdits(QLineEdit *entry);
 
     void reloadProfiles();
-    QJsonObject namedProfile();
+    QJsonObject namedProfile(const QString &op);
+    static QString profileOp(const QJsonObject &state);
     void saveProfile();
     bool loadProfile();
     void deleteProfile();
@@ -95,9 +136,23 @@ private:
     QList<Slot> slots_;
     QSet<int> activeCcds_;
     QMap<int, QWidget *> ccdColumns_;
+    QBoxLayout *coreCards_ = nullptr;
+    bool coresBuilt_ = false;
+    QList<QWidget *> slotAnchors_;  // search targets of the slots until the cards exist
+    std::function<void(bool unlocked)> refreshLock_;
     QMap<int, QLineEdit *> fillEntries_;
     QList<QPushButton *> applyButtons_;
     QLineEdit *coall_ = nullptr;
+    QPushButton *liveCoRefresh_ = nullptr;
+    QSet<QLineEdit *> liveCoFields_;
+    quint64 coFieldRevision_ = 0;
+    bool fillingFields_ = false;                       // a live read is writing the fields
+    bool coallEdited_ = false, slotsEdited_ = false;   // typed since the last live read, load or apply
+    QLabel *liveNote_ = nullptr, *coreNote_ = nullptr, *mapNote_ = nullptr;
+    QPushButton *perCoreApply_ = nullptr;
+    bool liveReadPending_ = false, liveReadInFlight_ = false;
+    QString liveReadToken_;       // co-state.json identity at the last successful live read
+    qint64 liveReadSuspend_ = -1;  // suspend offset at that read
     QMap<int, QLabel *> ccdTitles_;
     QSet<int> parkedNow_;
     QString x3dMode_;
@@ -111,21 +166,36 @@ private:
     void stopMsrStream();
     void showMsr(const QJsonObject &s);
     class QTimer *monTimer_ = nullptr;
+    void toggleRecording();
+    void stopRecording();
+    void recordSample(const QJsonObject &sample);
+    QPushButton *recordButton_ = nullptr;
+    QFile *recording_ = nullptr;
+    bool recordingJson_ = false;
+    quint64 recordingSample_ = 0;
     QCheckBox *msrOn_ = nullptr;
-    QLabel *monLbl_ = nullptr;
-    QMap<int, QLabel *> ccdTemps_;
+    QLabel *tctl_ = nullptr, *boost_ = nullptr, *peakClock_ = nullptr, *packagePower_ = nullptr;
+    QLabel *monitorDetails_ = nullptr;
+    QMap<QString, QLabel *> limitReadings_;
+    QHash<QLabel *, livetiles::Sparkline *> traces_;      // the last minutes beside each reading
+    QMap<QString, QProgressBar *> limitBars_;  // how much of each limit is in use
+    double peakMhz_ = 0, peakWatts_ = 0;       // highest core readings since the page was opened
+    QMap<int, QLabel *> ccdTemps_, ccdPowers_;
     class QProcess *msrStream_ = nullptr;  // parented to qApp (root child: exits on stdin EOF)
     bool msrGotSample_ = false;
     QHash<QString, double> limitSecs_;  // seconds each PM-table limit was binding since the monitor started
     QJsonObject msr_;                      // latest helper sample
-    QString boostText_, tempText_;
     class QRadioButton *rAll_ = nullptr;
     QComboBox *profileCombo_ = nullptr;
     QLabel *verified_ = nullptr;  // CPU test result of the selected profile (cpustress.h)
     QString loadedName_;          // profile last loaded or saved, and the grid state it gave (namedProfile)
     QJsonObject loadedState_;
+    QString loadedOp_;            // the write that profile applies: set_coall or set_coper_batch
     QPlainTextEdit *log_ = nullptr;
+    class RyzenAdvanced *advanced_ = nullptr;
     bool busy_ = false, profilesReady_ = true;
     TrialBar *trial_ = nullptr;
-    void revertTrial();  // "Trial apply": auto-revert unless kept
+    void offerTrial(const QString &id, qint64 deadline);
+    void trialControl(const QString &op, const QString &id, qint64 deadline);
+    void reportRollback(const QJsonObject &result);
 };

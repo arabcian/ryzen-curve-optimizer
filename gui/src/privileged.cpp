@@ -1,3 +1,4 @@
+#include "operationevents.h"
 #include "simulationguard.h"
 #include "privileged.h"
 #include "operationregistry.h"
@@ -6,15 +7,46 @@
 #include <QTimeZone>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QDir>
+#include <QFile>
 #include <QPointer>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTimer>
 #include <memory>
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace privileged {
 
 static operations::Registry registry;
+static std::uint64_t coSearchLease = 0;
+static int coSearchLockFd = -1;
+
+bool coSearchActive() { return coSearchLease && registry.active().contains(coSearchLease); }
+
+QString coSearchUnavailable() {
+    return QCoreApplication::translate("privileged", "Unavailable during CO Search.");
+}
+
+bool coSearchBlocks(const QString &helper, const QJsonObject &request) {
+    if (helper != QLatin1String("ryzen-curve-optimizer-helper")) return false;
+    const auto claims = operations::classify(helper.toStdString(), request.value("op").toString().toStdString());
+    return std::any_of(claims.claims.begin(), claims.claims.end(),
+                       [](const operations::Claim &claim) { return claim.access == operations::Access::Write; });
+}
+
+static void clearCoSearchLock() {
+    if (!coSearchLease || coSearchActive()) return;
+    coSearchLease = 0;
+    ::close(std::exchange(coSearchLockFd, -1));
+    operations::notifyChanged();
+}
 static QString describe(const operations::Entry &e) {
     const char *phase = QT_TRANSLATE_NOOP("privileged", "Running");
     switch (e.phase) {
@@ -53,16 +85,62 @@ QStringList operationHistory() {
 std::uint64_t acquireCpuCurveLease(QObject *ctx) {
     if (!ctx) return 0;
     const auto id = registry.tryLease("CO Search session", {{operations::Resource::CpuCurve, operations::Access::Write}});
+    Q_EMIT operations::events().helperChanged();
     if (!id) return 0;
-    QObject::connect(ctx, &QObject::destroyed, QCoreApplication::instance(), [id] { registry.abandonLease(*id); });
+    QObject::connect(ctx, &QObject::destroyed, QCoreApplication::instance(), [id] {
+        registry.abandonLease(*id);
+        Q_EMIT operations::events().helperChanged();
+    });
     return *id;
 }
-bool releaseCpuCurveLease(std::uint64_t id) { return registry.releaseLease(id); }
+
+std::uint64_t acquireCoSearchLease(QObject *ctx) {
+    if (!ctx || coSearchActive()) return 0;
+    const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    const QString dir = runtime + QStringLiteral("/ryzen-curve-optimizer");
+    if (runtime.isEmpty() || !QDir().mkpath(dir)) return 0;
+    const int fd = ::open(QFile::encodeName(dir + QStringLiteral("/co-search.lock")).constData(),
+                          O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return 0;
+    int locked;
+    do { locked = ::flock(fd, LOCK_EX | LOCK_NB); } while (locked != 0 && errno == EINTR);
+    using operations::Access;
+    using operations::Resource;
+    const auto id = locked == 0
+        ? registry.tryLease("CO Search session", {{Resource::CpuCurve, Access::Write}, {Resource::CoSearchProtection, Access::Write}})
+        : std::nullopt;
+    if (!id) { ::close(fd); return 0; }
+    coSearchLease = *id;
+    coSearchLockFd = fd;
+    QObject::connect(ctx, &QObject::destroyed, QCoreApplication::instance(), [id] {
+        registry.abandonLease(*id);
+        clearCoSearchLock();
+        Q_EMIT operations::events().helperChanged();
+    });
+    Q_EMIT operations::events().helperChanged();
+    operations::notifyChanged();
+    return *id;
+}
+bool releaseCpuCurveLease(std::uint64_t id) {
+    const bool released = registry.releaseLease(id);
+    if (released) {
+        clearCoSearchLock();
+        Q_EMIT operations::events().helperChanged();
+    }
+    return released;
+}
 
 static constexpr int EXIT_DISMISSED = 126, EXIT_NOT_AUTHORIZED = 127;
 
 QString helperPath(const QString &relative) {
     return QStringLiteral(RCO_HELPER_DIR "/") + relative;
+}
+
+QString pkexecPath() {
+    for (const auto &path : {QStringLiteral("/usr/bin/pkexec"), QStringLiteral("/bin/pkexec")}) {
+        if (QFileInfo(path).isExecutable()) return path;
+    }
+    return {};
 }
 
 QString Result::message() const {
@@ -89,15 +167,19 @@ static void runInternal(const QString &helper, const QByteArray &payload, QObjec
     // install.sh's PGO training run walks every tab of a real GUI build: it
     // must never reach a root helper (hardware writes during a compile).
     if (qEnvironmentVariableIsSet("RCO_PGO_TRAIN")) return fail(QStringLiteral("disabled during the PGO training run"));
+    const QString basename = QFileInfo(helper).fileName();
+    const auto request = QJsonDocument::fromJson(payload).object();
+    const bool protectedOperation = coSearchBlocks(basename, request);
+    const bool searchOwner = lease && lease == coSearchLease && coSearchActive();
+    if (protectedOperation && coSearchActive() && !searchOwner) return fail(coSearchUnavailable());
     // Fixed locations, like the Rust side: never resolve pkexec through $PATH.
     QString pkexec;
 #ifdef RCO_PRIVILEGED_FIXTURE
     // Compiled only into the dedicated CTest binary. No pkexec, no host helper.
     pkexec = QCoreApplication::applicationFilePath();
 #else
-    for (const char *c : {"/usr/bin/pkexec", "/bin/pkexec"})
-        if (QFileInfo(QString::fromLatin1(c)).isFile()) { pkexec = QString::fromLatin1(c); break; }
-    if (pkexec.isEmpty()) return fail(QCoreApplication::translate("privileged", "pkexec was not found. Install polkit (%1).").arg(QStringLiteral("polkit")));
+    pkexec = pkexecPath();
+    if (pkexec.isEmpty()) return fail(QCoreApplication::translate("privileged", "pkexec was not found. Install polkit."));
     if (!QFileInfo(helper).isFile()) return fail(QCoreApplication::translate("privileged", "helper not found: %1").arg(helper));
 #endif
 
@@ -109,18 +191,25 @@ static void runInternal(const QString &helper, const QByteArray &payload, QObjec
     // and only then deletes itself; `guard` decides whether the callback runs.
     // Reservation and registration occur in the same event-loop turn, before pkexec starts.
     // No new GUI-side gate is imposed on emergency reset or session cleanup; backend locks remain authoritative.
-    const auto helperName=QFileInfo(helper).fileName().toStdString();
-    const auto op=QJsonDocument::fromJson(payload).object().value(QStringLiteral("op")).toString().toStdString();
+    const auto helperName=basename.toStdString();
+    const auto op=request.value(QStringLiteral("op")).toString().toStdString();
     auto claims = operations::classify(helperName,op);
+    if (protectedOperation && !lease)
+        claims.claims.push_back({operations::Resource::CoSearchProtection, operations::Access::Read});
+    if (searchOwner && std::none_of(claims.claims.begin(), claims.claims.end(), [](const operations::Claim &claim) {
+        return claim.resource == operations::Resource::CpuCurve;
+    })) lease = 0;
     // Orchestrated sequences must not use the unowned emergency override:
     // starting a reset before a previous write exits can leave the curve dirty.
     if (waitForExit) claims.recoveryOverride = false;
     const auto reservation=registry.tryBegin(helperName,std::move(claims),lease);
+    Q_EMIT operations::events().helperChanged();
     if(!reservation) return fail(QCoreApplication::translate("privileged", "A conflicting operation is still running; no helper was started."));
     const auto operation=*reservation;
     auto *proc = new QProcess(QCoreApplication::instance());
     if (ctx) QObject::connect(ctx, &QObject::destroyed, proc, [operation] {
         registry.transition(operation, operations::Phase::OwnerGone);
+        Q_EMIT operations::events().helperChanged();
     });
     auto *timer = new QTimer(proc);
     timer->setSingleShot(true);
@@ -129,7 +218,7 @@ static void runInternal(const QString &helper, const QByteArray &payload, QObjec
     auto oversized = std::make_shared<bool>(false);
     auto stdoutBuf = std::make_shared<QByteArray>();
     auto stderrBuf = std::make_shared<QByteArray>();
-    const qsizetype outputLimit = helperName == "health-reader" && op == "ksnap" ? 80 * 1024 * 1024 : 4 * 1024 * 1024;
+    constexpr qsizetype outputLimit = 4 * 1024 * 1024;
     constexpr qsizetype errorLimit = 4096;
     auto drainOut = [=] {
         const auto chunk = proc->readAllStandardOutput();
@@ -162,6 +251,7 @@ static void runInternal(const QString &helper, const QByteArray &payload, QObjec
     QObject::connect(timer, &QTimer::timeout, proc, [=] {
         *timedOut = true;
         registry.transition(operation, operations::Phase::TimedOut);
+        Q_EMIT operations::events().helperChanged();
         Result r;
         r.error = QCoreApplication::translate("privileged", "the helper did not finish in time. If an authorization dialog is still open, close it and try again. Otherwise the helper may still be finishing in the background (it stops on its own within a few minutes): check the current values before retrying.");
         if (waitForExit) {
@@ -176,13 +266,20 @@ static void runInternal(const QString &helper, const QByteArray &payload, QObjec
     QObject::connect(proc, &QProcess::errorOccurred, proc, [=](QProcess::ProcessError e) {
         if (e != QProcess::FailedToStart) return;
         registry.finish(operation, operations::Outcome::NotStarted);
+        clearCoSearchLock();
+        Q_EMIT operations::events().helperChanged();
         Result r; r.error = QCoreApplication::translate("privileged", "could not start pkexec: %1").arg(proc->errorString());
         proc->deleteLater();
         finish(r);
     });
     QObject::connect(proc, &QProcess::finished, proc, [=](int code, QProcess::ExitStatus exitStatus) {
         proc->deleteLater();
-        if (*done) { registry.finish(operation, operations::Outcome::Unknown); return; }  // timeout: process has actually exited
+        if (*done) {
+            registry.finish(operation, operations::Outcome::Unknown); // timeout: process has actually exited
+            clearCoSearchLock();
+            Q_EMIT operations::events().helperChanged();
+            return;
+        }
         drainOut(); drainErr();
         Result r;
         const QByteArray &rawOut = *stdoutBuf;
@@ -222,6 +319,8 @@ static void runInternal(const QString &helper, const QByteArray &payload, QObjec
         }
         registry.finish(operation, !r.reached ? operations::Outcome::Unknown :
             r.ok() ? operations::Outcome::ReportedOk : operations::Outcome::ReportedFailure);
+        clearCoSearchLock();
+        Q_EMIT operations::events().helperChanged();
         finish(r);
     });
     // A runaway helper must not grow the GUI's memory without bound: helpers

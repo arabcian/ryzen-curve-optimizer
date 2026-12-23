@@ -1,6 +1,6 @@
 [package]
 name = "ryzen-cpustress"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.89"  # AVX-512 intrinsics in std::arch
 description = "CPU stability test: per-core and all-core work with a known result, for Curve Optimizer / undervolt offsets"

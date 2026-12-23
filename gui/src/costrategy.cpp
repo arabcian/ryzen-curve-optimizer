@@ -1,5 +1,6 @@
 #include "costrategy.h"
 
+#include <QProcess>
 #include <QJsonArray>
 #include <QMap>
 #include <algorithm>
@@ -42,9 +43,9 @@ int Trial::seconds() const {
     return total;
 }
 
-int Search::Walk::candidate(int start) const {
+int Search::Walk::candidate(int start, int stride) const {
     if (done) return 1;
-    int c = seeded ? pass - (coarse ? 5 : 1) : std::max(start, floor + 1);
+    int c = seeded ? pass - (coarse ? stride : 1) : std::max(start, floor + 1);
     if (c <= floor) c = pass - 1;  // all-core: don't overshoot a known failing offset
     return c > floor ? c : 1;
 }
@@ -54,9 +55,15 @@ int Search::Walk::coreCandidate(int limit, Tuning tuning) const {
     // crash), or limit - 1 when there is none: nothing at or below it is ever probed.
     if (done) return 1;
     // The start failed: climb from the failure towards stock; the first pass is the result.
+    // Refine: inside one coarse step above a failure, probe the untested values one point at a
+    // time, never the failure boundary. A wider gap (a recorded crash far below) keeps the step.
+    if (tuning.refine && seeded && floor >= limit && pass < 0 && pass - floor <= tuning.step)
+        return pass - 1 > floor ? pass - 1 : 1;
     if (up) {
         const int c = floor + tuning.step;
-        return c < pass ? c : 1;
+        if (c < pass) return c;
+        // The climb reached stock: with refine, the values between the failure and stock are still untried.
+        return tuning.refine && pass - 1 > floor ? pass - 1 : 1;
     }
     const int deepest = std::max(limit, floor + 1);
     if (pass <= deepest) return 1;
@@ -187,6 +194,25 @@ Trial Search::confirmTrial() const {
     return t;
 }
 
+std::optional<Test> ownTest(const QString &command, int minutes) {
+    const QStringList args = QProcess::splitCommand(command);
+    if (args.isEmpty() || minutes < 1) return std::nullopt;
+    return Test{args, minutes * 60, true};
+}
+
+OwnResult judgeOwn(bool timeUp, qint64 ranMs, int exitCode, bool crashed, bool errorPrinted, bool leftRunning) {
+    if (errorPrinted) return OwnResult::Fail;
+    if (timeUp) return OwnResult::Pass;
+    if (crashed) return OwnResult::Fail;
+    // A wrong argument or a launcher that only starts something else must not cost the cores their offsets.
+    if (ranMs < 10000 || leftRunning) return OwnResult::Invalid;
+    return exitCode == 0 ? OwnResult::Pass : OwnResult::Fail;
+}
+
+bool ownErrorIn(const QByteArray &output) {
+    return output.contains("FATAL ERROR") || output.contains("Hardware failure detected");
+}
+
 Trial Search::verifyTrial() const {
     // The whole found curve stays applied for every part; each part stops at the first wrong result. Light
     // and heavy parts alternate so single cores are also tested on a hot package:
@@ -194,10 +220,13 @@ Trial Search::verifyTrial() const {
     //    busy the shared voltage rail follows that core's request alone, at its highest boost - where a CO
     //    offset fails first. 2. `power` on every thread: dense FMA work up to the package power limit, the
     //    highest current, voltage droop and heat. 3. Every thread for two co cycles, fft-avx then ntt, right
-    //    after it: current steps and a lone core boosting in turn on a hot CPU. 4. More single-core cycles
-    //    with the other kernels (ntt, then fft-avx, ...). 5. The classic SSE load (different code) with random
-    //    1-200 ms idle pauses, if there is room. 6. `power` again, for the rest of the 20 minutes.
-    static constexpr int POWER_FIRST = 180, CO_ALL = 2 * FULL_SECONDS, POWER_LAST = 60;
+    //    after it: current steps and a lone core boosting in turn on a hot CPU. 4. `hop` (two or more
+    //    undervolted cores): one thread jumping between them every 0.3-60 ms, with and without idle waits, over
+    //    every ordered pair: a core waking into its highest boost while the shared rail moves from the previous
+    //    core's voltage request to its own. 5. More single-core cycles with the other kernels (ntt, then
+    //    fft-avx, ...). 6. The classic SSE load (different code) with random 1-200 ms idle pauses, if there is
+    //    room. 7. `power` again, for the rest of the 30 minutes (at least 130 s).
+    static constexpr int POWER_FIRST = 180, CO_ALL = 2 * FULL_SECONDS, HOP = 300, POWER_LAST = 130;
     const QList<int> v = values();
     QList<int> cpus;
     for (int i = 0; i < cores_.size(); ++i) if (v[i] < 0) cpus << cores_[i].cpus.first();
@@ -210,10 +239,14 @@ Trial Search::verifyTrial() const {
     };
     Trial t;
     t.perCore = v;
-    t.what = QStringLiteral("20-minute verification of the per-core set");
+    t.what = QStringLiteral("30-minute verification of the per-core set");
     const int pass = n * QUICK_SECONDS;  // one single-core co cycle on every undervolted core
-    int single = VERIFY_SECONDS - POWER_FIRST - CO_ALL - POWER_LAST - pass;  // what is left for parts 4 and 5
+    const int hop = cpus.size() >= 2 ? HOP : 0;
+    int single = VERIFY_SECONDS - POWER_FIRST - CO_ALL - hop - POWER_LAST - pass;  // what is left for parts 5 and 6
     t.tests << Test{cpustress(true, cpus, 1, 0, true), pass} << power(POWER_FIRST) << Test{cpustress(false, {}, 2, 1), CO_ALL};
+    if (hop > 0)
+        t.tests << Test{{QStringLiteral("percore"), QStringLiteral("--load"), QStringLiteral("hop"), QStringLiteral("--seconds"),
+                         QString::number(hop), QStringLiteral("--cpus"), list.join(',')}, hop};
     if (const int cycles = std::min(100, std::max(0, single) / pass); cycles > 0) {
         t.tests << Test{cpustress(true, cpus, cycles, 2, true), cycles * pass};
         single -= cycles * pass;
@@ -241,7 +274,7 @@ void Search::finishAllCore() {
 std::optional<Trial> Search::next() {
     if (!validTopology(cores_, limit_)) return std::nullopt;
     if (stage_ == Stage::AllCore) {
-        const int c = all_.candidate(tuning_.allCoreStart);
+        const int c = all_.candidate(tuning_.allCoreStart, tuning_.refine ? tuning_.step : 5);
         if (c <= 0) {
             cand_ = c; ++trials_; auto trial = allCoreTrial(c);
             trial.reason = !all_.seeded ? DecisionReason::InitialProbe : all_.coarse ? DecisionReason::CoarseDescent : DecisionReason::FineDescent;
@@ -373,7 +406,7 @@ void Search::report(const Outcome &o) {
             all_.floor = std::max(all_.floor, std::min(-1, cand_ + (o.interrupted ? 1 : 0)));
             if (all_.pass <= all_.floor) all_.pass = std::min(0, all_.floor + 1);
             // A failed start keeps the steps of 5 from stock; after a pass, steps of 1.
-            if (all_.pass < 0) all_.coarse = false;
+            if (all_.pass < 0 || tuning_.refine) all_.coarse = false;
         }
         break;
     case Stage::PerCore: {
@@ -382,12 +415,12 @@ void Search::report(const Outcome &o) {
         w.seeded = true;
         if (o.pass) {
             w.pass = cand_;
-            if (w.up) w.done = true;  // first pass above a failed start
+            if (w.up) { w.done = !tuning_.refine || w.pass <= w.floor + 1; if (!w.done) w.up = false; }  // first pass above a failed start
         } else {
             w.floor = std::max(w.floor, cand_);
             // The result is the last pass; nothing more negative is tried. A failed start (nothing
             // passed yet) climbs from the failure towards stock instead.
-            if (w.pass < 0) w.done = true;
+            if (w.pass < 0) w.done = !tuning_.refine || w.pass <= w.floor + 1;
             else w.up = true;
         }
         tested_ = -1;
@@ -428,7 +461,7 @@ QString Search::stageText() const {
         const int left = int(std::count_if(per_.begin(), per_.end(), [](const Walk &w) { return !w.done; }));
         return QStringLiteral("Per-core search (%1/%2 cores pending; step %3)").arg(left).arg(per_.size()).arg(tuning_.step);
     }
-    case Stage::Confirm: return mode_ == Mode::PerCore ? QStringLiteral("20-minute verification") : QStringLiteral("Confirmation");
+    case Stage::Confirm: return mode_ == Mode::PerCore ? QStringLiteral("30-minute verification") : QStringLiteral("Confirmation");
     case Stage::Done: return QStringLiteral("Finished");
     }
     return {};
@@ -442,19 +475,21 @@ int Search::estimateMinutes(Mode mode, Level level, int cores, int limit, Tuning
         int probes = 0;
         for (int i = 0; i < cores; ++i) {
             const int first = std::clamp(starts.value(i, 0), limit, 0);
-            probes += 1 + (first - limit + tuning.step - 1) / tuning.step;
+            probes += 1 + (first - limit + tuning.step - 1) / tuning.step + (tuning.refine ? tuning.step - 1 : 0);
         }
         const int seconds = probes * s.trialCycles * QUICK_SECONDS
-                          + std::max(VERIFY_SECONDS, cores * QUICK_SECONDS + 360);
+                          + std::max(VERIFY_SECONDS, cores * QUICK_SECONDS + 430 + (cores >= 2 ? 300 : 0));
         return (seconds + 59) / 60;
     }
-    const int allTrials = std::max(1, -limit * 2 / 3 / 5) + 3;
+    const int allTrials = tuning.refine && tuning.valid()
+        ? (-limit + tuning.step - 1)/tuning.step + tuning.step
+        : std::max(1, -limit * 2 / 3 / 5) + 3;
     return allTrials * (std::min(s.topCores, cores) + s.trialCycles)
            + cores * s.confirmPerCore + s.confirmAllCore;
 }
 
 static QJsonObject tuningJson(Tuning tuning) {
-    return {{"all_core_start", tuning.allCoreStart}, {"step", tuning.step}};
+    return {{"all_core_start", tuning.allCoreStart}, {"step", tuning.step}, {"refine", tuning.refine}};
 }
 
 /// Versions 3 / 4 had one per-core "initial" (it becomes every core's start, see load()) and a fixed
@@ -465,6 +500,7 @@ static std::optional<Tuning> parseTuning(const QJsonObject &o, int version) {
         if (!o.value("all_core_start").isDouble() || !o.value("step").isDouble()) return std::nullopt;
         t.allCoreStart = o.value("all_core_start").toInt(1);
         t.step = o.value("step").toInt(-1);
+        t.refine = o.value("refine").toBool();
     } else {
         if (!o.value("initial").isDouble() || (version == 4 && !o.value("step").isDouble())) return std::nullopt;
         const int initial = o.value("initial").toInt(1);

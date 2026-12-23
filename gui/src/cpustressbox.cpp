@@ -1,8 +1,14 @@
+#include "operationevents.h"
+#include "glyphs.h"
 #include "cpustressbox.h"
 #include "stresscoverage.h"
 
 #include "curvestate.h"
+#include "curvevalues.h"
+#include "privileged.h"
 #include "ryzentab.h"
+#include "sysinfo.h"
+#include "testcard.h"
 #include "theme.h"
 
 #include <QCheckBox>
@@ -25,6 +31,7 @@
 
 namespace {
 
+constexpr int SETTLE_MS = 3000;
 constexpr int STUCK_GRACE_S = 120;  // the tool ends itself; one still running this long after is killed
 
 int plural(qint64 n) { return int(qMin<qint64>(n, INT_MAX)); }
@@ -40,7 +47,7 @@ QString bootId() {
     return f.open(QIODevice::ReadOnly) ? QString::fromLatin1(f.readAll()).trimmed() : QString();
 }
 
-/// The Curve Optimizer profile file behind a "profile:NAME" curve state, or "" (Intel undervolt, all-core, stock).
+/// The Curve Optimizer profile file behind a "profile:NAME" curve state, or "" (all-core, stock).
 QString profileFile(const QString &curve) {
     if (!curve.startsWith(QLatin1String("profile:"))) return {};
     return ryzen::profilesDir() + QLatin1Char('/') + curve.mid(8) + QStringLiteral(".json");
@@ -50,11 +57,11 @@ QString profileFile(const QString &curve) {
 
 CpuStressBox::CpuStressBox(std::function<bool()> canStart, QWidget *parent)
     : QWidget(parent), canStart_(std::move(canStart)) {
-    // A titled frame of its own: each test is a separate run, not part of the one above.
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
     auto *frame = new QGroupBox(tr("CPU Test"));
-    frame->setObjectName(QStringLiteral("box_yellow"));
+    glyphs::title(frame, "chip");
+    frame->setObjectName(QStringLiteral("box_grey"));
     outer->addWidget(frame);
     auto *root = new QVBoxLayout(frame);
 
@@ -67,27 +74,31 @@ CpuStressBox::CpuStressBox(std::function<bool()> canStart, QWidget *parent)
         return;
     }
 
-
     auto *intro = new QLabel(QStringLiteral("<span style='color:%1'>%2</span>").arg(theme::MUTED,
-        tr("Runs work whose correct result is known and compares every result, without changing the CPU curve. Per core: one thread visits every core in turn at its highest boost, "
+        tr("Runs work whose correct result is known and compares every result, and looks for machine checks and lockups in the kernel log. It does not change the CPU curve. Per core: one thread visits every core in turn at its highest boost, "
            "where a Curve Optimizer or undervolt offset fails first; use it after per-core offsets. All cores: every "
            "CPU at once; use it after an all-core offset. SSE keeps the clock highest; AVX2 / AVX-512 add heat and "
-           "current. An unstable offset can also freeze or reset the machine: the core that was loaded is then shown "
-           "here after the reboot. Each result is kept with the CPU curve in effect.")
+           "current. Hover the loads for what each one does. An unstable offset can also freeze or reset the machine: the core that was loaded is then shown "
+           "here after the reboot. A pass is evidence, not proof. Each result is kept with the CPU curve in effect.")
             .toHtmlEscaped()));
     intro->setWordWrap(true);
     root->addWidget(intro);
+    testcard::head(root, QStringLiteral("cpu"), intro,
+                   tr("Looks for the core that fails at its offset. An unstable offset can freeze or reset the machine."));
     klogNote_ = new QLabel(QStringLiteral("<span style='color:%1'>%2</span>").arg(theme::MUTED,
-        tr("The verdict uses the test’s computed results. Kernel machine checks require a separate log review.").toHtmlEscaped()));
+        tr("The kernel log could not be read: machine checks and lockups are not counted, only wrong results.").toHtmlEscaped()));
     klogNote_->setWordWrap(true);
+    klogNote_->hide();
     root->addWidget(klogNote_);
 
     auto *row = new QHBoxLayout;
+    row->addWidget(new QLabel(tr("Test")));
     mode_ = new QComboBox;
     mode_->addItem(tr("Per core"), static_cast<int>(cpustress::Mode::PerCore));
     mode_->addItem(tr("All cores"), static_cast<int>(cpustress::Mode::AllCore));
     row->addWidget(mode_);
     load_ = new QComboBox;
+    load_->setSizeAdjustPolicy(QComboBox::AdjustToContents);  // filled after the first show
     row->addWidget(load_);
     durationLabel_ = new QLabel;
     row->addWidget(durationLabel_);
@@ -119,6 +130,7 @@ CpuStressBox::CpuStressBox(std::function<bool()> canStart, QWidget *parent)
                                 "1-200 ms, so the core keeps leaving idle states and boosting again. Curve Optimizer offsets often\n"
                                 "fail there although a steady load passes."));
     row2->addWidget(transitions_);
+    connect(load_, &QComboBox::currentIndexChanged, this, &CpuStressBox::loadChanged);
     row2->addStretch(1);
     root->addLayout(row2);
 
@@ -132,8 +144,8 @@ CpuStressBox::CpuStressBox(std::function<bool()> canStart, QWidget *parent)
     results_->setRootIsDecorated(false);
     results_->setHeaderLabels({tr("Date"), tr("Test"), tr("Duration"), tr("Errors"), tr("Result"), tr("Failed"), tr("CPU Curve")});
     results_->header()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    results_->setMaximumHeight(160);
-    root->addWidget(results_);
+    root->addWidget(results_, 1);
+    testcard::form(root, row, status_);
 
     ticker_ = new QTimer(this);  // only while a test runs
     ticker_->setInterval(1000);
@@ -144,9 +156,12 @@ CpuStressBox::CpuStressBox(std::function<bool()> canStart, QWidget *parent)
     if (!crashed.isEmpty()) {
         const QJsonObject c = crashed.last().toObject();
         const int cpu = c.value(QStringLiteral("cpu")).toInt(-1);
-        const QString where = cpu >= 0 ? tr("while %1 was loaded").arg(cpuName(cpu)) : tr("during the all-core test");
-        const QString msg = tr("The machine went down %1 (CPU curve: %2). Back that offset off before trusting it.")
-                                .arg(where, c.value(QStringLiteral("curve")).toString());
+        const QString where = cpu >= 0 ? tr("while %1 was loaded").arg(cpuName(cpu))
+            : cpustress::hops(c.value(QStringLiteral("load")).toString()) ? tr("during the core-switching test") : tr("during the all-core test");
+        QString curve = curvevalues::label(c.value(QStringLiteral("curve")).toString(), c.value(QStringLiteral("curve_fp")).toString());
+        if (c.contains(QStringLiteral("core_offset")))
+            curve += QStringLiteral(", ") + tr("%1 at offset %2").arg(c.value(QStringLiteral("core")).toString()).arg(c.value(QStringLiteral("core_offset")).toInt());
+        const QString msg = tr("The machine went down %1 (CPU curve: %2). Back that offset off before trusting it.").arg(where, curve);
         note(msg, theme::DANGER);
         QTimer::singleShot(0, this, [this, msg] { Q_EMIT alert(tr("CPU test: the machine went down"), msg); });
     }
@@ -156,10 +171,11 @@ CpuStressBox::CpuStressBox(std::function<bool()> canStart, QWidget *parent)
         if (infoProc->property("handled").toBool()) return;
         infoProc->setProperty("handled",true);
         if (ok) info_ = cpustress::parseInfo(infoProc->readAllStandardOutput());
-        if (info_.loads.contains(QLatin1String("sse"))) load_->addItem(tr("SSE (highest boost)"), QStringLiteral("sse"));
-        if (info_.loads.contains(QLatin1String("avx2"))) load_->addItem(QStringLiteral("AVX2"), QStringLiteral("avx2"));
-        if (info_.loads.contains(QLatin1String("avx512"))) load_->addItem(QStringLiteral("AVX-512"), QStringLiteral("avx512"));
-        if (info_.loads.contains(QLatin1String("power"))) load_->addItem(tr("Power"), QStringLiteral("power"));
+        for (const QString &l : std::as_const(info_.loads)) {
+            if (cpustress::hops(l) && info_.cores.size() < 2) continue;
+            load_->addItem(loadName(l), l);
+            load_->setItemData(load_->count() - 1, loadTip(l), Qt::ToolTipRole);
+        }
         run_->setEnabled(!info_.cores.isEmpty() && load_->count()>0);
         if (!run_->isEnabled()) {
             if (status_->text().contains(tr("Reading CPU test capabilities…"))) note(tr("ryzen-cpustress could not read the CPU topology."),theme::WARN);
@@ -174,14 +190,68 @@ CpuStressBox::CpuStressBox(std::function<bool()> canStart, QWidget *parent)
     infoProc->start(program_,{QStringLiteral("info")});
 }
 
+// Child processes outlive the widgets their slots use: ~QProcess waits for a running
+// process and emits finished() into them. Cut the slots first, as CoolingPage does.
+CpuStressBox::~CpuStressBox() {
+    // An orderly exit (SIGTERM at shutdown) during a run: the "running" record would read as a crash
+    // of the machine at the next boot. Record what it is, an interrupted run.
+    if (proc_) cpustress::store(record(cpustress::verdictName(cpustress::Verdict::Incomplete)));
+    for (auto *p : findChildren<QProcess *>(Qt::FindDirectChildrenOnly)) { p->disconnect(this); p->kill(); p->waitForFinished(2000); }
+}
+
 void CpuStressBox::fillDurations() {
-    const bool perCore = mode_->currentData().toInt() == static_cast<int>(cpustress::Mode::PerCore);
+    const QString load = load_->currentData().toString();
+    const bool perCore = mode_->currentData().toInt() == static_cast<int>(cpustress::Mode::PerCore) && !cpustress::hops(load);
     durationLabel_->setText(perCore ? tr("Per core") : tr("Duration"));
-    duration_->clear();
-    for (int m : perCore ? QList<int>{1, 3, 6, 10} : QList<int>{5, 10, 15, 30, 60}) duration_->addItem(tr("%n min", nullptr, m), m * 60);
-    duration_->setCurrentIndex(1);  // 3 min a core / 10 min
-    cyclesLabel_->setVisible(perCore);
-    cycles_->setVisible(perCore);
+    if (durationKind_ != int(perCore)) {  // another load keeps the chosen time
+        durationKind_ = perCore;
+        duration_->clear();
+        for (int m : perCore ? QList<int>{1, 3, 6, 10} : QList<int>{5, 10, 15, 30, 60}) duration_->addItem(tr("%n min", nullptr, m), m * 60);
+        duration_->setCurrentIndex(1);  // 3 min a core / 10 min
+    }
+    cyclesLabel_->setVisible(perCore && !cpustress::ownSchedule(load));
+    cycles_->setVisible(perCore && !cpustress::ownSchedule(load));
+}
+
+void CpuStressBox::loadChanged() {
+    load_->setToolTip(loadTip(load_->currentData().toString()));
+    if (cpustress::hops(load_->currentData().toString())) mode_->setCurrentIndex(mode_->findData(static_cast<int>(cpustress::Mode::PerCore)));
+    fillDurations();
+    setIdle(true);  // the list is only enabled while nothing runs
+}
+
+QString CpuStressBox::loadName(const QString &load) {
+    if (load == QLatin1String("sse")) return tr("SSE (highest boost)");
+    if (load == QLatin1String("avx2")) return QStringLiteral("AVX2");
+    if (load == QLatin1String("avx512")) return QStringLiteral("AVX-512");
+    if (load == QLatin1String("power")) return tr("Power limit (AVX)");
+    if (load == QLatin1String("co")) return tr("CO cycle");
+    if (load == QLatin1String("hop")) return tr("Core switching");
+    if (load == QLatin1String("fftram")) return tr("FFT in RAM");
+    if (load == QLatin1String("transient")) return tr("ZenSMU: transient");
+    if (load == QLatin1String("mixed")) return tr("ZenSMU: mixed");
+    if (load == QLatin1String("int")) return tr("ZenSMU: integer");
+    if (load == QLatin1String("fp")) return tr("ZenSMU: floating point");
+    if (load == QLatin1String("cache")) return tr("ZenSMU: cache");
+    if (load == QLatin1String("mem")) return tr("ZenSMU: memory");
+    return load.toUpper();
+}
+
+QString CpuStressBox::loadTip(const QString &load) {
+    if (load == QLatin1String("sse")) return tr("The lightest load: the core stays at its highest boost clock, where an offset usually fails first.");
+    if (load == QLatin1String("avx2")) return tr("256-bit vector work: more current and heat, a lower clock.");
+    if (load == QLatin1String("avx512")) return tr("512-bit vector work: still more current and heat.");
+    if (load == QLatin1String("power")) return tr("The load that draws the most current. With all cores it runs into the package power limit.");
+    if (load == QLatin1String("co")) return tr("The cycle of CO Search, one minute each: big-number FFTs with SSE and AVX and an integer transform, then ten idle / load patterns.");
+    if (load == QLatin1String("hop")) return tr("One thread jumps from core to core every 0.3-60 ms, over every pair of cores: each core wakes straight into its boost.");
+    if (load == QLatin1String("fftram")) return tr("An FFT larger than the L3 cache: the memory controller and RAM work together with the core.");
+    if (load == QLatin1String("transient")) return tr("A small FFT and dense AVX2 work with a pause of 0.25 ms in between: the current steps up from idle about a thousand times a second.");
+    if (load == QLatin1String("mixed")) return tr("Integer, floating-point and cache work in quick turns.");
+    if (load == QLatin1String("int")) return tr("Integer unit only: 64-bit multiplies and bit mixing, forwards and back again.");
+    if (load == QLatin1String("fp")) return tr("A chain of multiply-add steps on 8 numbers. Lighter than AVX2.");
+    if (load == QLatin1String("cache")) return tr("Writes, changes and reads back 256 KiB in the L1 and L2 caches, each time in another order.");
+    if (load == QLatin1String("mem")) return tr("Bit patterns in a buffer larger than the L3 cache. A wrong result can come from the RAM as well as from the core.");
+    return {};
 }
 
 void CpuStressBox::note(const QString &text, const char *color) {
@@ -193,10 +263,20 @@ void CpuStressBox::setIdle(bool idle) {
     for (QWidget *w : {static_cast<QWidget *>(mode_), static_cast<QWidget *>(load_), static_cast<QWidget *>(duration_),
                        static_cast<QWidget *>(cycles_), static_cast<QWidget *>(transitions_)})
         w->setEnabled(idle);
+    const QString load = load_->currentData().toString();
+    mode_->setEnabled(idle && !cpustress::hops(load));
+    transitions_->setEnabled(idle && !cpustress::ownSchedule(load));
+}
+
+void CpuStressBox::onFault(const QJsonObject &e) {
+    if (!proc_ || !cpustress::isCpuFault(e.value(QStringLiteral("kind")).toString())) return;
+    ++faults_;
+    const int cpu = cpustress::eventCpu(e.value(QStringLiteral("text")).toString());
+    if (cpu >= 0 && !faultCpus_.contains(cpu)) faultCpus_.append(cpu);
 }
 
 QString CpuStressBox::cpuName(int cpu) const {
-    // On AMD: the CCD and the Curve Optimizer slot of the Ryzen tab (the n-th core of its CCD).
+    // The CCD and the Curve Optimizer slot of the Ryzen tab (the n-th core of its CCD).
     {
         const ryzen::Layout l = ryzen::detect();
         for (auto it = l.cores.cbegin(); it != l.cores.cend(); ++it)
@@ -213,37 +293,74 @@ QString CpuStressBox::cpuList(const QList<int> &cpus) const {
 }
 
 int CpuStressBox::totalSeconds() const {
-    return runMode_ == cpustress::Mode::PerCore ? seconds_ * int(info_.cores.size()) * cycles_n_ : seconds_;
+    return runMode_ == cpustress::Mode::PerCore && !cpustress::hops(load_name_) ? seconds_ * int(info_.cores.size()) * cycles_n_ : seconds_;
 }
 
 void CpuStressBox::start() {
+    if (privileged::coSearchActive()) { note(privileged::coSearchUnavailable(), theme::WARN); return; }
     if (info_.cores.isEmpty() || load_->count()==0) return;
     if (!canStart_()) { note(tr("Finish the curve write or trial before starting a test."), theme::WARN); return; }
     runMode_ = static_cast<cpustress::Mode>(mode_->currentData().toInt());
     seconds_ = duration_->currentData().toInt();
-    cycles_n_ = runMode_ == cpustress::Mode::PerCore ? cycles_->value() : 1;
     load_name_ = load_->currentData().toString();
+    cycles_n_ = runMode_ == cpustress::Mode::PerCore && !cpustress::ownSchedule(load_name_) ? cycles_->value() : 1;
     plan_ = cpustress::plan(runMode_, load_name_, seconds_, transitions_->isChecked(), cycles_n_);
     if (!plan_.error.isEmpty()) { note(tr("The test settings are not valid."), theme::WARN); return; }
-    launch();
+    // Machine checks and lockups that the kernel logs from here on count against the test.
+    starting_ = true;
+    operations::notifyChanged();
+    run_->setEnabled(false);
+    setIdle(false);
+    scanKernel([this](bool ok, const QJsonArray &, double last) {
+        starting_ = false;
+        kernelLive_ = ok;
+        kmsgSeq_ = last;
+        klogNote_->setVisible(!ok);
+        launch();
+    });
+}
+
+// health-reader reads the kernel log as root (read-only, no password).
+void CpuStressBox::scanKernel(std::function<void(bool, const QJsonArray &, double)> then) {
+    privileged::run(privileged::helperPath(QStringLiteral("health-reader")), QJsonObject{{"since", kmsgSeq_}}, this,
+        [then](const privileged::Result &r) { then(r.ok(), r.json.value("events").toArray(), r.json.value("last_seq").toDouble()); }, 30000);
 }
 
 QJsonObject CpuStressBox::record(const QString &verdict) const {
     QJsonObject o{{"id", id_}, {"t", id_}, {"boot", bootId()}, {"verdict", verdict},
                   {"mode", cpustress::modeName(runMode_)}, {"load", load_name_}, {"seconds", seconds_}, {"cycles", cycles_n_},
-                  {"transitions", plan_.args.contains(QStringLiteral("--transitions"))}, {"kernel_log", false},
+                  {"transitions", cpustress::ownSchedule(load_name_) || plan_.args.contains(QStringLiteral("--transitions"))},
                   {"curve", curve_}, {"cpu", run_state_.cpu}};
     // Coverage of the run: CPUs under test.
     QJsonArray cpus;
     for (int c : run_state_.cpus) cpus.append(c);
     if (!cpus.isEmpty()) o[QStringLiteral("cpus")] = cpus;
     if (!profileHash_.isEmpty()) o[QStringLiteral("profile_hash")] = profileHash_;
+    // What was really written (the curve journal), not only its name: a profile saved again under the same
+    // name with other offsets keeps its own fingerprint, and a crash shows the offset of the core under load.
+    if (curveRecord_.contains(QStringLiteral("fp"))) o[QStringLiteral("curve_fp")] = curveRecord_.value(QStringLiteral("fp"));
+    if (curveRecord_.contains(QStringLiteral("values"))) {
+        o[QStringLiteral("curve_values")] = curveRecord_.value(QStringLiteral("values"));
+        if (const auto hit = coreOf_.constFind(run_state_.cpu); hit != coreOf_.cend())
+            if (const auto off = curvevalues::coOffset(curveRecord_.value(QStringLiteral("values")), hit->first, hit->second)) {
+                o[QStringLiteral("core")] = QStringLiteral("CCD%1 core %2").arg(hit->first).arg(hit->second);
+                o[QStringLiteral("core_offset")] = *off;
+            }
+    }
     return o;
 }
 
 void CpuStressBox::launch() {
     id_ = QDateTime::currentSecsSinceEpoch();
     curve_ = curvestate::current(QStringLiteral("cpu"));  // what the result is about: the curve in effect at the start
+    curveRecord_ = curvestate::record(QStringLiteral("cpu"));
+    coreOf_.clear();
+    if (curveRecord_.contains(QStringLiteral("values"))) {
+        const ryzen::Layout l = ryzen::detect();
+        for (auto it = l.cores.cbegin(); it != l.cores.cend(); ++it)
+            for (int slot = 0; slot < it.value().size(); ++slot)
+                for (int cpu : it.value().at(slot).cpus) coreOf_.insert(cpu, {it.key(), slot});
+    }
     profileHash_.clear();
     if (const QString pf = profileFile(curve_); !pf.isEmpty()) {
         QFile f(pf);
@@ -252,15 +369,17 @@ void CpuStressBox::launch() {
     run_state_ = {};
     partial_.clear();
     cancelled_ = false;
+    faults_ = 0;
+    faultCpus_.clear();
     cpustress::store(record(QStringLiteral("running")));  // left behind if the machine goes down
     proc_ = new QProcess(this);
+    operations::notifyChanged();
     proc_->setStandardErrorFile(QProcess::nullDevice());  // diagnostics only; the verdict is on stdout
     connect(proc_, &QProcess::readyReadStandardOutput, this, &CpuStressBox::readOutput);
     connect(proc_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus st) { finished(code, st == QProcess::CrashExit); });
     connect(proc_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
         if (e == QProcess::FailedToStart) finished(-1, true);
     });
-    Q_EMIT runningChanged(true);
     elapsed_.start();
     ticker_->start();
     run_->setText(tr("Stop"));
@@ -274,9 +393,12 @@ void CpuStressBox::tick() {
     if (!proc_) return;
     const qint64 s = elapsed_.elapsed() / 1000;
     if (s >= totalSeconds() + STUCK_GRACE_S) proc_->kill();  // recorded as not finished
-    QString text = runMode_ == cpustress::Mode::PerCore
+    if (const auto t = sysinfo::cpuTempC()) { tempMin_ = std::min(tempMin_, *t); tempMax_ = std::max(tempMax_, *t); }
+    QString text = cpustress::hops(load_name_)
+        ? tr("Core-switching test: %1 of %2 min").arg(s / 60).arg(totalSeconds() / 60)
+        : runMode_ == cpustress::Mode::PerCore
         ? tr("Per-core test: %1 of about %2 min, %3 of %4 cores done").arg(s / 60).arg(totalSeconds() / 60)
-              .arg(run_state_.done.size()).arg(info_.cores.size() * cycles_n_)
+              .arg(run_state_.done.size()).arg(info_.cores.size() * (load_name_ == QLatin1String("co") ? seconds_ / 60 : cycles_n_))
         : tr("All-core test: %1 of %2 min").arg(s / 60).arg(totalSeconds() / 60);
     if (runMode_ == cpustress::Mode::PerCore && run_state_.cpu >= 0) text += QStringLiteral(" · ") + tr("now on %1").arg(cpuName(run_state_.cpu));
     text += QStringLiteral(" · ") + tr("%n error(s)", nullptr, plural(run_state_.errors));
@@ -295,24 +417,45 @@ void CpuStressBox::readOutput() {
 }
 
 void CpuStressBox::finished(int exitCode, bool crashed) {
-    if (!proc_) return;
+    if (!proc_ || settling_) return;
     ticker_->stop();
     readOutput();
     if (!partial_.isEmpty()) cpustress::feed(run_state_, QString::fromUtf8(partial_));
     const qint64 seconds = elapsed_.elapsed() / 1000;
-    const cpustress::Verdict v = cpustress::verdict(run_state_, exitCode, crashed, cancelled_, 0);
+    settling_ = true;
+    run_->setEnabled(false);
+    // The machine check that a failure caused may be logged after the process is gone (proc_ stays set, so onFault counts).
+    QTimer::singleShot(SETTLE_MS, this, [this, exitCode, crashed, seconds] {
+        if (!kernelLive_) { conclude(exitCode, crashed, seconds); return; }
+        scanKernel([this, exitCode, crashed, seconds](bool ok, const QJsonArray &events, double) {
+            kernelLive_ = ok;
+            klogNote_->setVisible(!ok);
+            for (const auto &e : events) onFault(e.toObject());
+            conclude(exitCode, crashed, seconds);
+        });
+    });
+}
+
+void CpuStressBox::conclude(int exitCode, bool crashed, qint64 seconds) {
+    settling_ = false;
+    const cpustress::Verdict v = cpustress::verdict(run_state_, exitCode, crashed, cancelled_, faults_);
     QJsonObject result = record(cpustress::verdictName(v));
     result[QStringLiteral("seconds")] = seconds;
     result[QStringLiteral("chunks")] = run_state_.chunks;
     result[QStringLiteral("errors")] = run_state_.errors;
+    result[QStringLiteral("faults")] = faults_;
     QJsonArray failed;
     for (int c : run_state_.failed) failed.append(c);
     result[QStringLiteral("failed")] = failed;
+    QJsonArray fc;
+    for (int c : std::as_const(faultCpus_)) fc.append(c);
+    result[QStringLiteral("fault_cpus")] = fc;
+    if (!kernelLive_) result[QStringLiteral("kernel_log")] = false;  // a pass without kernel events is weaker evidence
     result.remove(QStringLiteral("cpu"));
     const bool saved = cpustress::store(result);
     proc_->deleteLater();
     proc_ = nullptr;
-    Q_EMIT runningChanged(false);
+    operations::notifyChanged();
     run_->setText(tr("Start"));
     setIdle(true);
     run_->setEnabled(true);
@@ -322,10 +465,13 @@ void CpuStressBox::finished(int exitCode, bool crashed) {
         text = QStringLiteral("<span style='color:%1'>%2</span>").arg(theme::OK,
             tr("No errors. A pass is evidence, not proof: the offset may still fail under another load or at idle.").toHtmlEscaped());
     } else if (v == cpustress::Verdict::Fail) {
-        QString body = tr("%1 wrong result(s) with the current CPU curve.")
-                           .arg(run_state_.errors);
+        QString body = tr("%1 wrong result(s), %2 machine check(s) / lockup(s). The CPU curve in effect is not stable.")
+                           .arg(run_state_.errors).arg(faults_);
         if (!run_state_.failed.isEmpty()) body += QLatin1Char(' ') + tr("Wrong results on: %1.").arg(cpuList(run_state_.failed));
-        if (!run_state_.failed.isEmpty()) body += QLatin1Char(' ') + tr("Make the offset of those slots less negative (for example by 5) in Ryzen Curve and test again.");
+        if (!faultCpus_.isEmpty()) body += QLatin1Char(' ') + tr("Kernel errors named: %1.").arg(cpuList(faultCpus_));
+        if (cpustress::usesRam(load_name_))
+            body += QLatin1Char(' ') + tr("This load also uses the RAM: test the memory too before you blame the core.");
+        else body += QLatin1Char(' ') + tr("Make the offset of those slots less negative (for example by 5) in Ryzen Curve and test again.");
         text = QStringLiteral("<span style='color:%1'>%2</span>").arg(theme::DANGER, body.toHtmlEscaped());
     } else {
         text = tr("Not finished: the test was stopped or ended early (exit code %1).").arg(exitCode).toHtmlEscaped();
@@ -335,7 +481,7 @@ void CpuStressBox::finished(int exitCode, bool crashed) {
     status_->setVisible(true);
     status_->setText(text);
     if (v == cpustress::Verdict::Fail)
-        Q_EMIT alert(tr("CPU test failed"), tr("%n error(s) during the CPU test.", nullptr, plural(run_state_.errors)));
+        Q_EMIT alert(tr("CPU test failed"), tr("%n error(s) during the CPU test.", nullptr, plural(run_state_.errors + faults_)));
     fill();
 }
 
@@ -349,7 +495,7 @@ void CpuStressBox::fill() {
                             : v == QLatin1String("crashed") ? tr("machine went down") : v == QLatin1String("running") ? tr("running")
                             : tr("incomplete");
         const bool perCore = o.value(QStringLiteral("mode")).toString() == QLatin1String("percore");
-        QString test = (perCore ? tr("Per core") : tr("All cores")) + QStringLiteral(" · ") + o.value(QStringLiteral("load")).toString().toUpper();
+        QString test = (perCore ? tr("Per core") : tr("All cores")) + QStringLiteral(" · ") + loadName(o.value(QStringLiteral("load")).toString());
         if (o.value(QStringLiteral("transitions")).toBool()) test += QStringLiteral(" · ") + tr("transitions");
         const int faults = o.value(QStringLiteral("faults")).toInt();
         QString errors = QString::number(o.value(QStringLiteral("errors")).toInteger());
@@ -365,7 +511,13 @@ void CpuStressBox::fill() {
             test, v == QLatin1String("crashed") ? QStringLiteral("-") : tr("%n min", nullptr, int(o.value(QStringLiteral("seconds")).toInteger() / 60)),
             v == QLatin1String("crashed") ? QStringLiteral("-") : errors, shown,
             badNames.isEmpty() ? QStringLiteral("-") : tr("CPU %1").arg(badNames.join(QStringLiteral(", "))),
-            o.value(QStringLiteral("curve")).toString()});
+            curvevalues::label(o.value(QStringLiteral("curve")).toString(), o.value(QStringLiteral("curve_fp")).toString())});
+        if (const QStringList vals = curvevalues::lines(QStringLiteral("cpu_co"), o.value(QStringLiteral("curve_values"))); !vals.isEmpty()) {
+            QString tip = vals.join(QLatin1Char('\n'));
+            if (o.contains(QStringLiteral("core_offset")))
+                tip.prepend(tr("Last core under load: %1 at offset %2").arg(o.value(QStringLiteral("core")).toString()).arg(o.value(QStringLiteral("core_offset")).toInt()) + QStringLiteral("\n\n"));
+            it->setToolTip(6, tip);
+        }
         if (!bad.isEmpty()) it->setToolTip(5, cpuList(bad));
         // What a pass covered; a short scan is marked so it is not read as long verification.
         it->setToolTip(1, stresscoverage::describe(o));
