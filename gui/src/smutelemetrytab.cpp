@@ -1,7 +1,6 @@
 #include "smutelemetrytab.h"
 
 #include "privileged.h"
-#include "simulationguard.h"
 #include "smulayout.h"
 #include "sysinfo.h"
 #include "theme.h"
@@ -793,10 +792,6 @@ void SmuTelemetryTab::startStream() {
     if (stream_ || !viewed()) return;
     const QString launcher = privileged::pkexecPath();
     const QString helper = privileged::helperPath(QStringLiteral("ryzen-curve-optimizer-helper"));
-    if (simulationguard::active.load() || qEnvironmentVariableIsSet("RCO_PGO_TRAIN")) {
-        showStatus(tr("Live SMU telemetry is disabled in this session."));
-        return;
-    }
     if (launcher.isEmpty() || !QFileInfo(helper).isExecutable()) {
         showStatus(tr("pkexec or ryzen-curve-optimizer-helper is unavailable."));
         retry_->show();

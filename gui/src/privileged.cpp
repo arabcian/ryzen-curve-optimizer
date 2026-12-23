@@ -1,5 +1,4 @@
 #include "operationevents.h"
-#include "simulationguard.h"
 #include "privileged.h"
 #include "operationregistry.h"
 #include <QCoreApplication>
@@ -77,9 +76,6 @@ QStringList activeOperations() {
 bool resourceActive(const QString &helperName) {
     for (const auto &item : registry.active()) if (item.second.resource == helperName.toStdString()) return true;
     return false;
-}
-QStringList operationHistory() {
-    QStringList out; for (const auto &e : registry.history()) out << describe(e); return out;
 }
 
 std::uint64_t acquireCpuCurveLease(QObject *ctx) {
@@ -160,13 +156,6 @@ static void runInternal(const QString &helper, const QByteArray &payload, QObjec
         Result r; r.error = msg;
         QTimer::singleShot(0, ctx, [cb, r] { cb(r); });
     };
-    if (simulationguard::active.load()) {
-        ++simulationguard::blockedRoot;
-        return fail(QStringLiteral("simulation: privileged request blocked"));
-    }
-    // install.sh's PGO training run walks every tab of a real GUI build: it
-    // must never reach a root helper (hardware writes during a compile).
-    if (qEnvironmentVariableIsSet("RCO_PGO_TRAIN")) return fail(QStringLiteral("disabled during the PGO training run"));
     const QString basename = QFileInfo(helper).fileName();
     const auto request = QJsonDocument::fromJson(payload).object();
     const bool protectedOperation = coSearchBlocks(basename, request);

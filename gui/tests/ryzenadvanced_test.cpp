@@ -319,12 +319,6 @@ int main(int argc, char **argv) {
     page(limits, "balanced", shaper);
     CHECK(ppt->isEnabled() && ppt->value() == 88 && editor->targets() == both);
     CHECK(calls.size() == beforeReturn + 3);
-    const int beforeContext = calls.size();
-    editor->contextChanged();
-    editor->contextChanged();
-    app.processEvents();
-    CHECK(calls.size() == beforeContext + 1 && feature() == "limits");
-    page(limits, "balanced", shaper);
     host.hide();
     // ryzen_smu driver class 20 has no Curve Shaper but STAPM and slow PPT.
     QWidget dragon;

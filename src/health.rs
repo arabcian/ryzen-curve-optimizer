@@ -12,7 +12,6 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 
 const MAX_EVENTS: usize = 300;
-const MAX_KLOG: usize = 4000;
 
 /// (code, level, meaning). level: critical = the GPU needs a reset/reboot.
 const XIDS: &[(u32, &str, &str)] = &[
@@ -280,8 +279,8 @@ fn attach_sources(events: &mut [Value], sources: &[(u64, &'static str)]) {
 #[derive(Debug, Default, PartialEq)]
 struct Coverage { more: bool, lost: u64, overrun: bool }
 
-/// One parsed /dev/kmsg record: priority, sequence number, timestamp and body.
-struct KRecord<'a> { pri: u32, seq: u64, ts: u64, body: &'a str }
+/// One parsed /dev/kmsg record: sequence number, timestamp and body.
+struct KRecord<'a> { seq: u64, ts: u64, body: &'a str }
 
 fn open_kmsg() -> Result<std::fs::File, String> {
     std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -304,14 +303,14 @@ fn read_kmsg<R: Read>(f: &mut R, since: u64, cap: usize, mut keep: impl FnMut(&K
                 let rec = String::from_utf8_lossy(&buf[..n]);
                 let Some((head, body)) = rec.split_once(';') else { continue };
                 let mut h = head.split(',');
-                let Some(pri) = h.next().and_then(|s| s.parse::<u32>().ok()) else { continue };
+                if h.next().and_then(|s| s.parse::<u32>().ok()).is_none() { continue }  // priority
                 let Some(seq) = h.next().and_then(|s| s.parse::<u64>().ok()) else { continue };
                 let ts: u64 = h.next().and_then(|s| s.parse().ok()).unwrap_or(0);
                 if seq < expected { last = last.max(seq); continue; }
                 if seq > expected { cov.lost = cov.lost.saturating_add(seq - expected); }
                 expected = seq.saturating_add(1);
                 if seq <= since { last = last.max(seq); continue; }
-                if let Some(v) = keep(&KRecord { pri, seq, ts, body }) {
+                if let Some(v) = keep(&KRecord { seq, ts, body }) {
                     if out.len() >= cap {
                         // Not consumed: the next page starts with this record.
                         cov.more = true;
@@ -349,61 +348,6 @@ fn events_from<R: Read>(f: &mut R, since: u64) -> Result<(Vec<Value>, u64, Cover
     })?;
     attach_sources(&mut page.0, &sources);
     Ok(page)
-}
-
-/// How long one phase of a suspend took, from "PM: noirq resume of devices complete after 12.345 msecs" (logged only with
-/// /sys/power/pm_debug_messages): (is it part of the resume, ms).
-fn pm_phase(msg: &str) -> Option<(bool, f64)> {
-    let (phase, time) = msg.strip_prefix("PM: ")?.split_once(" of devices complete after ")?;
-    let ms = time.strip_suffix(" msecs")?.parse().ok()?;
-    match phase.split(' ').next_back()? { "suspend" => Some((false, ms)), "resume" => Some((true, ms)), _ => None }
-}
-
-/// After `since`: the classified events, the time devices took to (suspend, resume) in ms, and the next cursor.
-pub fn sleep_log(since: u64) -> (Vec<Value>, Option<f64>, Option<f64>, u64) {
-    let mut took = [None, None];
-    let read = open_kmsg().and_then(|mut f| read_kmsg(&mut f, since, usize::MAX, |r| {
-        let msg = r.body.lines().next().unwrap_or("");
-        if let Some((resume, ms)) = pm_phase(msg) { *took[usize::from(resume)].get_or_insert(0.0) += ms; }
-        classify(msg)
-    }));
-    let (mut events, last) = read.map(|(events, last, _)| (events, last)).unwrap_or((Vec::new(), since));
-    events.truncate(50);
-    (events, took[0], took[1], last)
-}
-
-/// Whether the Kernel log keeps a record: every record of level warning or worse (level <= 4), and
-/// below that only what `classify` recognises as a hardware/driver fault. The NVIDIA driver prints
-/// "NVRM: Xid" below warning level, so a level filter alone dropped Xids that the Events list showed.
-fn klog_keeps(level: u32, first_line: &str) -> bool {
-    level <= 4 || classify(first_line).is_some()
-}
-
-/// Every kernel log record of level warning or worse (pri & 7 <= 4) with seq > since, plus the
-/// lower-level records `klog_keeps` lets through (reported as level 4: the saved format ends at
-/// WARN), continuation lines (leading space) folded into their record. One page of at most MAX_KLOG
-/// records. Err("EPERM") when the kernel log is restricted.
-fn klog_records(since: u64) -> Result<(Vec<Value>, u64, Coverage), String> {
-    let mut f = open_kmsg()?;
-    read_kmsg(&mut f, since, MAX_KLOG, |r| {
-        if !klog_keeps(r.pri & 7, r.body.lines().next().unwrap_or("")) { return None; }
-        // Body: the message (may span several lines), then " KEY=value" dictionary
-        // lines (leading space) that dmesg does not print either.
-        let msg: String = r.body.lines().take_while(|l| !l.starts_with(' ')).collect::<Vec<_>>().join(" ⏎ ")
-            .chars().take(1000).collect();
-        Some(json!({"seq": r.seq, "ts_us": r.ts, "level": (r.pri & 7).min(4), "msg": scrub(&msg)}))
-    })
-}
-
-/// {"ok", "records", "last_seq", "boot_id", "more", "lost", "overrun"} or {"ok": false, "needs_root": true}.
-pub fn klog(since: u64) -> Value {
-    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim().to_owned();
-    match klog_records(since) {
-        Ok((records, last, cov)) => json!({"ok": true, "records": records, "last_seq": last, "boot_id": boot_id,
-            "more": cov.more, "lost": cov.lost, "overrun": cov.overrun}),
-        Err(e) if e == "EPERM" => json!({"ok": false, "needs_root": true, "error": "the kernel log is restricted (kernel.dmesg_restrict=1)"}),
-        Err(e) => json!({"ok": false, "error": e}),
-    }
 }
 
 /// Parse Linux AER sysfs lines such as "TOTAL_ERR_COR: 14" exactly.
@@ -471,13 +415,6 @@ mod tests {
         assert!(classify("sched_ext: BPF scheduler \"lavd_1.0\" unregistered").is_none());
     }
     #[test]
-    fn suspend_phases_are_timed() {
-        assert_eq!(pm_phase("PM: suspend of devices complete after 812.345 msecs"), Some((false, 812.345)));
-        assert_eq!(pm_phase("PM: noirq resume of devices complete after 1.5 msecs"), Some((true, 1.5)));
-        assert_eq!(pm_phase("PM: suspend of devices aborted after 812.345 msecs"), None);
-        assert_eq!(pm_phase("PM: suspend entry (s2idle)"), None);
-    }
-    #[test]
     fn aer_sysfs_format_and_unknowns() {
         // As the kernel prints it: "%s %llu" per error, then "TOTAL_%s %llu".
         let real = "RxErr 0\nBadTLP 3\nBadDLLP 0\nRollover 0\nTimeout 0\nNonFatalErr 0\nCorrIntErr 0\nHeaderOF 0\nTOTAL_ERR_COR 3\n";
@@ -542,16 +479,6 @@ mod tests {
         let mask = "a".repeat(4096);
         assert_eq!(scrub(&mask), mask);
         assert_eq!(scrub("x ffffABCD12345678 0xFFFF123456789ABC bffff123456789abc"), "x <addr> <addr> bffff123456789abc");
-    }
-    #[test]
-    fn klog_keeps_low_level_hardware_faults_only() {
-        let xid = "NVRM: Xid (PCI:0000:01:00): 69, pid=4242, name=game.exe, Class Error: ChId 0010";
-        for level in [0, 3, 4, 5, 6] { assert!(klog_keeps(level, xid), "Xid at level {level}"); }
-        assert!(klog_keeps(6, "NVRM: GPU0 _kgspIsHeartbeatTimedOut: heartbeat timed out"));
-        // Routine chatter below warning stays out; warning and worse is kept whatever it says.
-        assert!(!klog_keeps(6, "NVRM: loading NVIDIA UNIX Open Kernel Module"));
-        assert!(!klog_keeps(5, "usb 1-1: new high-speed USB device number 2"));
-        assert!(klog_keeps(4, "usb 1-1: new high-speed USB device number 2"));
     }
     #[test]
     fn xid_lines() {

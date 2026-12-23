@@ -10,13 +10,13 @@
 
 namespace testcard {
 /// A picture and one short sentence; the full text of `intro` moves to its tooltip.
-inline void head(QVBoxLayout *root, const QString &area, QLabel *intro, const QString &brief) {
+inline void head(QVBoxLayout *root, QLabel *intro, const QString &brief) {
     intro->setToolTip(intro->text());
     intro->setText(brief);
     intro->setProperty("tone", "dim");
     auto *line = new QHBoxLayout;
     line->setSpacing(theme::GAP_M);
-    line->addWidget(new AreaIcon(area));
+    line->addWidget(new AreaIcon);
     line->addWidget(intro, 1);
     root->insertLayout(0, line);
 }

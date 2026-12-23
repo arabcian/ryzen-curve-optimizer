@@ -2,8 +2,7 @@
 // Ryzen Curve Optimizer search, all-core or per-core, at three test levels (costrategy.h decides what to
 // try; ryzen-cpustress --load co tests it in 60 s cycles). Every candidate is temporary: the curve goes
 // back to stock when the search ends, fails or is cancelled, and the result is saved as a Ryzen Curve
-// profile, never applied. The search can run under a scene of its own (the power level the CPU will
-// really be used at). A journal written before every trial lets a search
+// profile, never applied. A journal written before every trial lets a search
 // that froze or rebooted the machine resume afterwards, the trial in flight counting as failed.
 #include "coevidence.h"
 #include "costrategy.h"
@@ -40,8 +39,7 @@ class CoSearchDialog : public QDialog {
 public:
     explicit CoSearchDialog(QWidget *parent = nullptr);
     bool prepareForShutdown();
-    void stopForSafeMode();
-    bool operationActive() const { return finalizing_ || running_ || applying_ || resetting_ || sceneApplying_ || preparing_ || recoveryBusy_ || !perfTest_.isNull() || cpuLease_ != 0; }
+    bool operationActive() const { return finalizing_ || running_ || applying_ || resetting_ || preparing_ || recoveryBusy_ || !perfTest_.isNull() || cpuLease_ != 0; }
 protected:
     void closeEvent(QCloseEvent *event) override;
     void reject() override;
@@ -109,7 +107,7 @@ private:
     void applyPreset(const QString &name);
     bool saveProfile(const QString &name, int margin = 0) const;
 
-    QComboBox *mode_, *level_, *scene_, *preset_;
+    QComboBox *mode_, *level_, *preset_;
     QSpinBox *limit_, *allStart_, *step_;
     QPushButton *applyTuning_;
     QLabel *estimate_, *status_;
@@ -152,17 +150,17 @@ private:
 
     std::uint64_t cpuLease_ = 0; // retained until stock reset/throughput actually exits
     QDBusUnixFileDescriptor sleepInhibitor_;
-    bool pausedMeasurement_ = false, safeModeRequested_ = false;
+    bool pausedMeasurement_ = false;
     std::function<void()> resumeWork_;
     QString measurementProfile_;
     bool running_ = false, abort_ = false, applying_ = false, resetting_ = false, finished_ = false;
-    bool sceneApplying_ = false, quitting_ = false, finalizing_ = false;
+    bool quitting_ = false, finalizing_ = false;
     bool suspendInterrupted_ = false;
     qint64 suspendBaselineNs_ = -1;
     qint64 testStart_ = 0, testDeadlineBootMs_ = 0;
     quint64 kmsgSeq_ = 0;
     QHash<QString, QString> mceBefore_;
-    QString startScene_, priorScene_, bootId_;
+    QString bootId_;
     QJsonArray attempts_;
     QJsonObject trialEvidence_; // observation metadata only, never used to select a candidate
     QSet<int> excluded_;               // per-core: cores the user left out (coreKey(ccd, slot))

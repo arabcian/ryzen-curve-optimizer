@@ -35,7 +35,6 @@ public:
     bool includeOffsets() const;
     bool active() const { return applying_ || !id_.isEmpty(); }
     void profileApplied(const QString &message);
-    void contextChanged();
     void retryPending();
 Q_SIGNALS:
     void activityChanged();

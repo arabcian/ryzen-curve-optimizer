@@ -37,7 +37,6 @@ add_executable(ryzen-curve-optimizer
     src/notify.cpp     src/notify.h
     src/platformprofile.cpp src/platformprofile.h
     src/sysinfo.cpp    src/sysinfo.h
-    src/sysfs.h
 )
 
 # Theme glyphs (checkbox tick, spin/combo chevrons), @2x for HiDPI. Compiled
@@ -106,8 +105,6 @@ if(RCO_BUILD_TESTS)
             "slotmap|"
             "smulayout|src/smulayout.cpp+src/smulayout.h"
             "curvevalues|"
-            "tunejournal|src/diagsources.cpp"
-            "tlpprofile|src/platformprofile.cpp+src/platformprofile.h"
             "i18n|src/i18n.cpp+src/i18n.h")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 test)

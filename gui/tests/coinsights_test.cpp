@@ -36,14 +36,6 @@ int main() {
     // equal to the deepest low core is not "more negative"
     CHECK(rankAnomalies({200, 180, 120, 100}, {-25, -10, -25, -20}).isEmpty());
 
-    // etaMinutes
-    const int verify = cosearch::VERIFY_SECONDS / 60;
-    CHECK(etaMinutes(10, 0, 16, 120, true) == 110);
-    CHECK(etaMinutes(200, 0, 16, 120, true) == 0);
-    CHECK(etaMinutes(40, 4, 16, 120, true) == 120 + verify);
-    CHECK(etaMinutes(40, 16, 16, 120, true) == verify);
-    CHECK(etaMinutes(40, 16, 16, 120, false) == 0);
-
     if (failures) std::fprintf(stderr, "%d failure(s)\n", failures);
     else std::puts("coinsights: all checks passed");
     return failures ? 1 : 0;

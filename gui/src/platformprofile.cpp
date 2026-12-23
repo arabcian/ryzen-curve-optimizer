@@ -3,7 +3,6 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
-#include <QMap>
 #include <QSocketNotifier>
 #include <QTimer>
 #include <fcntl.h>
@@ -15,17 +14,10 @@
 
 namespace pp {
 
-#ifdef RCO_HOME_TEST
-QString testClassDir = QStringLiteral("/sys/class/platform-profile");
-static const QString &CLASS_DIR = testClassDir;
-#else
 static const QString CLASS_DIR = QStringLiteral("/sys/class/platform-profile");
-#endif
 static const QString LEGACY_PROFILE = QStringLiteral("/sys/firmware/acpi/platform_profile");
-static const QString LEGACY_CHOICES = QStringLiteral("/sys/firmware/acpi/platform_profile_choices");
 
-// The Live box, the device rows, Scenes and the GPU tabs read a few hundred
-// sysfs attributes per poll. QFile::read(64 KiB) allocated (and QFile's own
+// The live monitor reads many sysfs attributes per poll. QFile::read(64 KiB) allocated (and QFile's own
 // read buffer added another) 64 KiB per attribute for what is almost always
 // under 32 bytes; this is one open() and read() into the stack, and only a
 // file that actually fills the first page grows a heap buffer.
@@ -61,36 +53,6 @@ std::optional<QString> readText(const QString &path) {
 }
 
 QString Handler::path() const { return CLASS_DIR + '/' + node + QStringLiteral("/profile"); }
-
-bool tlpManagesProfile(const QString &root) {
-    const QString etc = root + QStringLiteral("/etc"), share = root + QStringLiteral("/usr/share/tlp");
-    if (!QFile::exists(share + QStringLiteral("/defaults.conf")) && !QFile::exists(etc + QStringLiteral("/tlp.conf"))) return false;
-    QStringList files{share + QStringLiteral("/defaults.conf"), etc + QStringLiteral("/tlp.conf")};
-    for (const QString &e : QDir(etc + QStringLiteral("/tlp.d")).entryList({QStringLiteral("*.conf")}, QDir::Files, QDir::Name))
-        files << etc + QStringLiteral("/tlp.d/") + e;
-    QMap<QByteArray, QByteArray> value;  // last assignment wins
-    for (const QString &f : files) {
-        const auto raw = readRaw(f);
-        if (!raw) continue;
-        for (const QByteArray &line : raw->split('\n')) {
-            const QByteArray l = line.trimmed();
-            const int eq = l.indexOf('=');
-            if (l.startsWith('#') || eq <= 0) continue;
-            const QByteArray key = l.left(eq).trimmed();
-            if (key != "PLATFORM_PROFILE_ON_AC" && key != "PLATFORM_PROFILE_ON_BAT" && key != "PLATFORM_PROFILE_ON_SAV" && key != "TLP_ENABLE") continue;
-            QByteArray v = l.mid(eq + 1).trimmed();
-            if (const int h = v.indexOf(" #"); h >= 0) v = v.left(h).trimmed();
-            v.replace('"', "").replace('\'', "");
-            value[key] = v.trimmed();
-        }
-    }
-    // TLP_ENABLE=0 turns TLP off entirely (its udev / boot runs apply nothing).
-    if (value.value("TLP_ENABLE") == "0") return false;
-    value.remove("TLP_ENABLE");
-    for (const QByteArray &v : std::as_const(value))
-        if (!v.isEmpty()) return true;
-    return false;
-}
 
 /// First-generation Custom mode is broken before a known BIOS release on these
 /// boards (same table as the Ryzen Curve Optimizer project (machine.rs) custom_mode_needs_bios;
@@ -151,20 +113,10 @@ std::optional<Handler> primaryHandler() {
     return hs.first();
 }
 
-bool available() { return !handlers().isEmpty() || readText(LEGACY_PROFILE).has_value(); }
-
 std::optional<QString> currentProfile(const std::optional<Handler> &h) {
     // Per-handler first: the legacy file says "custom" whenever handlers merely disagree.
     if (h) if (auto v = h->current(); v && !v->isEmpty()) return v;
     return readText(LEGACY_PROFILE);
-}
-
-QStringList offeredProfiles(const std::optional<Handler> &h) {
-    QStringList names = h ? h->choices : readText(LEGACY_CHOICES).value_or(QString()).split(' ', Qt::SkipEmptyParts);
-    if (h && h->supportsCustom()) names << QStringLiteral("custom");
-    QStringList out;
-    for (const QString &p : VALID_PROFILES) if (names.contains(p)) out << p;
-    return out;
 }
 
 // ── change notifications ────────────────────────────────────────────────────

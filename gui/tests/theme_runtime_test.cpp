@@ -125,8 +125,6 @@ int main(int argc, char **argv) {
     for (int i=0;i<20;++i) {
         const QString id=i%2?QStringLiteral("graphite"):QStringLiteral("pastel-mint-cream");
         CHECK(theme::applyLivePalette(app,id)); app.processEvents();
-        CHECK(theme::profileAccent(QStringLiteral("performance"))==QString::fromLatin1(theme::DANGER));
-        CHECK(theme::profileAccent(QStringLiteral("quiet"))==QString::fromLatin1(theme::INFO));
         CHECK(label.styleSheet()==QStringLiteral("color:%1").arg(theme::WARN));
         CHECK(draft.text()==QStringLiteral("unchanged") && draft.selectionStart()==1 && draft.selectedText()==QStringLiteral("nch"));
         CHECK(theme::revision()==initial+quint64(i)+1 && theme::lastLiveRefreshNanos()>=0);

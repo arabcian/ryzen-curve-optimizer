@@ -1,5 +1,5 @@
 #pragma once
-// Health → Curve stability → CPU test: the logic behind CpuStressBox, kept free of widgets so it can be
+// CPU test: the logic behind CpuStressBox, kept free of widgets so it can be
 // tested (tests/cpustress_test.cpp).
 //
 // `ryzen-cpustress` (crates/ryzen-cpustress) runs as the user: `percore` moves one thread from
@@ -20,10 +20,6 @@ namespace cpustress {
 
 enum class Mode { PerCore, AllCore };
 enum class Verdict { Pass, Fail, Incomplete };
-enum class PresetApply { Rejected, Shared, Partial, Applied };
-
-// Shared and partial replies still require releasing the game session.
-PresetApply presetApply(const QJsonObject &reply);
 
 constexpr int KEEP = 50;
 constexpr int MAX_CYCLES = 10;

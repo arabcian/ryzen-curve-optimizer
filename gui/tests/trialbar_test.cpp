@@ -23,23 +23,9 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     TrialBar::setClockForTest([] { return fakeNow; });
 
-    // 01 stock mode: unticking during a trial reverts exactly once; it is not a Keep.
+    // 01: unticking requests Revert, once.
     {
-        TrialBar bar(QStringLiteral("test/stock"));
-        auto *box = bar.findChild<QCheckBox *>();
-        box->setChecked(true);
-        int reverts = 0;
-        bar.offer([&] { ++reverts; });
-        CHECK(bar.running());
-        box->setChecked(false);
-        CHECK(!bar.running());
-        CHECK(reverts == 1);
-        fakeNow += 60'000; tick(bar);
-        CHECK(reverts == 1);
-    }
-    // 01 helper mode: unticking requests Revert, once.
-    {
-        TrialBar bar(QStringLiteral("test/helper"), TrialBar::Mode::Helper);
+        TrialBar bar(QStringLiteral("test/helper"));
         auto *box = bar.findChild<QCheckBox *>();
         box->setChecked(true);
         QList<TrialBar::Decision> got;
@@ -52,51 +38,35 @@ int main(int argc, char **argv) {
     // 01 Keep and time-out racing: only one decision is processed.
     {
         TrialBar bar(QStringLiteral("test/race"));
-        bar.findChild<QCheckBox *>()->setChecked(true);
-        int reverts = 0;
-        bar.offer([&] { ++reverts; });
+        QList<TrialBar::Decision> got;
+        bar.offerManaged(fakeNow + 30'000, [&](TrialBar::Decision d) { got << d; });
         QPushButton *keep = nullptr;
         for (auto *b : bar.findChildren<QPushButton *>()) if (b->text() == QStringLiteral("Keep")) keep = b;
         CHECK(keep);
         if (keep) keep->click();
         fakeNow += 31'000; tick(bar);
-        CHECK(reverts == 0);
+        CHECK(got == QList{TrialBar::Decision::Keep});
         CHECK(!bar.running());
     }
-    // 04: 35 s pass while the GUI delivers a single tick (frozen event loop or suspend): revert at once.
+    // 04: 35 s pass while the GUI delivers a single tick (frozen event loop or suspend): expired at once, one time.
     {
         TrialBar bar(QStringLiteral("test/clock"));
-        bar.findChild<QCheckBox *>()->setChecked(true);
-        int reverts = 0;
-        bar.offer([&] { ++reverts; });
+        QList<TrialBar::Decision> got;
+        bar.offerManaged(fakeNow + 30'000, [&](TrialBar::Decision d) { got << d; });
         fakeNow += 35'000;
         tick(bar);
-        CHECK(reverts == 1);
         CHECK(!bar.running());
         tick(bar);
-        CHECK(reverts == 1);
+        CHECK(got == QList{TrialBar::Decision::Expired});
     }
     // 04: ticks that arrive faster than real time do not shorten the trial either.
     {
         TrialBar bar(QStringLiteral("test/fast"));
-        bar.findChild<QCheckBox *>()->setChecked(true);
-        int reverts = 0;
-        bar.offer([&] { ++reverts; });
+        QList<TrialBar::Decision> got;
+        bar.offerManaged(fakeNow + 30'000, [&](TrialBar::Decision d) { got << d; });
         for (int i = 0; i < 40; ++i) tick(bar);
-        CHECK(reverts == 0);
+        CHECK(got.isEmpty());
         CHECK(bar.running());
-    }
-    // A revert that failed is armed again, even when "Trial apply" was unticked meanwhile.
-    {
-        TrialBar bar(QStringLiteral("test/rearm"));
-        bar.findChild<QCheckBox *>()->setChecked(false);
-        int reverts = 0;
-        bar.offer([&] { ++reverts; });
-        CHECK(!bar.running());
-        bar.arm([&] { ++reverts; });
-        CHECK(bar.running());
-        fakeNow += 31'000; tick(bar);
-        CHECK(reverts == 1 && !bar.running());
     }
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     std::puts("trialbar: ok");

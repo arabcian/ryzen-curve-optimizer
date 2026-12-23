@@ -17,7 +17,6 @@
 #include "cpustressbox.h"
 #include "platformprofile.h"
 #include "ryzentab.h"
-#include "scenes.h"
 #include "theme.h"
 #include <QCloseEvent>
 #include <QCoreApplication>
@@ -77,7 +76,23 @@ static QString stateDir() {
 static QString journalPath() { return stateDir() + "/co-search-session.json"; }
 static QString crashGuardPath() { return stateDir() + "/co-search-crash-guards.json"; }
 static QString allCoreGuardPath() { return stateDir() + "/co-search-allcore-guard.json"; }
-static QString settingsPath() { return QFileInfo(scenes::dir()).path() + "/co-search.json"; }
+static QString settingsPath() {
+    return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/ryzen-curve-optimizer/co-search.json";
+}
+/// false = on battery, true = on mains, nullopt = unknown (desktop, no power supply information).
+static std::optional<bool> onAc() {
+    std::optional<bool> seen;
+    const QDir ps(QStringLiteral("/sys/class/power_supply"));
+    for (const QString &e : ps.entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::System)) {
+        QFile type(ps.filePath(e) + QStringLiteral("/type"));
+        if (!type.open(QIODevice::ReadOnly) || type.read(16).trimmed() != "Mains") continue;
+        QFile online(ps.filePath(e) + QStringLiteral("/online"));
+        if (!online.open(QIODevice::ReadOnly)) continue;
+        if (online.read(4).trimmed() == "1") return true;
+        seen = false;
+    }
+    return seen;
+}
 /// BIOS version the firmware reports; CO behaviour changes with the AGESA a BIOS update brings.
 static QString biosVersion() {
     QFile f(QStringLiteral("/sys/class/dmi/id/bios_version"));
@@ -304,11 +319,10 @@ static QHash<int, int> crashGuardMap(const QJsonArray &guards) {
     return out;
 }
 
-/// Physical cores that can be searched (parked CCDs left out), in CCD / slot order.
+/// Physical cores that can be searched, in CCD / slot order.
 static QList<Core> coresOf(const ryzen::Layout &layout) {
     QList<Core> cores;
     for (auto it = layout.cores.cbegin(); it != layout.cores.cend(); ++it) {
-        if (layout.parked.contains(it.key())) continue;
         for (int i = 0; i < it.value().size(); ++i)
             cores << Core{it.key(), i, it.value()[i].cpus, it.value()[i].highestPerf.value_or(-1)};
     }
@@ -498,13 +512,6 @@ CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new
     ownRow->addWidget(ownCommand_, 1);
     ownRow->addWidget(ownMinutes_);
     form->addRow(tr("Own test:"), ownRow);
-    auto *row2 = new QHBoxLayout;
-    scene_ = new QComboBox;
-    scene_->setToolTip(tr("Scene applied for the search: set it to the power level you will use every day, since the\n"
-                          "offsets a CPU holds depend on the clocks and temperatures that level gives. Scenes that apply\n"
-                          "a CPU curve profile are not offered. The previous scene is applied again afterwards."));
-    row2->addWidget(scene_, 1);
-    form->addRow(tr("CO search scene:"), row2);
     v->addLayout(form);
     estimate_ = new QLabel;
     estimate_->setProperty("role", "muted");
@@ -628,10 +635,7 @@ CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new
         if (resetting_ || (!running_ && !finalizing_)) return;
         if (running_ && stopIfSuspended()) return;
         updateMeasurementPause();
-        if (sceneApplying_ || !running_ || pausedMeasurement_) return;
-        if (scenes::gameSessions() > 0 || scenes::activeScene() != startScene_) {
-            note(tr("Scene or game tuning ownership changed; cancelling search."), theme::WARN); cancel(); return;
-        }
+        if (!running_ || pausedMeasurement_) return;
         if (!applying_ && (trial_ || confirmPassed_) && curvestate::record("cpu") != expectedCurveRecord_) {
             note(tr("CPU curve was changed externally during this trial; cancelling."), theme::WARN); cancel(); return;
         }
@@ -744,7 +748,7 @@ void CoSearchDialog::updateEstimate() {
             estimate_->setText(progress + QStringLiteral("\n") + tr("Benchmark paused."));
             return;
         }
-        if (resetting_ || abort_ || sceneApplying_ || applying_ || !trial_ || !testElapsed_.isValid() ||
+        if (resetting_ || abort_ || applying_ || !trial_ || !testElapsed_.isValid() ||
             testIndex_ < 0 || testIndex_ >= trial_->tests.size()) {
             estimate_->setText(progress + QStringLiteral("\n") + tr("Remaining time unknown during preparation, result checks, cancellation or restoration."));
             return;
@@ -869,11 +873,6 @@ void CoSearchDialog::applyPreset(const QString &name) {
 
 void CoSearchDialog::loadSettings() {
     reloadPresets();
-    scene_->addItem(tr("(keep the current settings)"), QString());
-    for (const QString &n : scenes::names()) {
-        const auto s = scenes::load(n);
-        if (s && s->cpu.kind != scenes::Choice::Profile) scene_->addItem(n, n);  // a CO profile would replace the trials
-    }
     QFile f(settingsPath());
     if (!f.open(QIODevice::ReadOnly) || f.size() > 65536) return;
     const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
@@ -890,7 +889,6 @@ void CoSearchDialog::loadSettings() {
         starts_.insert(coreKey(c.value("ccd").toInt(), c.value("slot").toInt()), std::clamp(c.value("value").toInt(), ryzen::coFloor(), 0));
     }
     preset_->setCurrentIndex(std::max(0, preset_->findData(o.value("preset").toString())));
-    scene_->setCurrentIndex(std::max(0, scene_->findData(o.value("scene").toString())));
 }
 
 void CoSearchDialog::saveSettings() const {
@@ -905,8 +903,7 @@ void CoSearchDialog::saveSettings() const {
                                       {"level", level_->currentData().toString()}, {"limit", limit_->value()},
                                       {"all_core_start", allStart_->value()}, {"step", step_->value()}, {"refine", refine_->isChecked()},
                                       {"own_command", ownCommand_->text()}, {"own_minutes", ownMinutes_->value()},
-                                      {"excluded", excluded}, {"starts", starts}, {"preset", preset_->currentData().toString()},
-                                      {"scene", scene_->currentData().toString()}}).toJson());
+                                      {"excluded", excluded}, {"starts", starts}, {"preset", preset_->currentData().toString()}}).toJson());
     f.commit();
 }
 
@@ -921,14 +918,13 @@ bool CoSearchDialog::writeJournal() {
         {"search", search_->save()}, {"pending", trial_.has_value()},
         {"trial", trial_ ? trialSignature_ : QJsonObject{}},
         {"dispatch", trial_ ? trialEvidence_ : QJsonObject{}},
-        {"scene", scene_->currentData().toString()}, {"prior_scene", priorScene_},
         {"reboots", hardReboots_}, {"attempts", attempts_}, {"evidence", evidence_}, {"active_cpu", activeCpu_},
         {"peaks", peaks}, {"verify_profile", verifiedProfile_}, {"clean_exit", cleanExit_}}).toJson(QJsonDocument::Compact);
     return corecovery::commit(journalPath(), journalSnapshot_, data);
 }
 
 bool CoSearchDialog::acAvailable() {
-    if (scenes::onAc() == std::optional<bool>(false)) {
+    if (onAc() == std::optional<bool>(false)) {
         QMessageBox::warning(this, tr("On battery"), tr("Connect the charger first. CO Search runs on AC power only."));
         return false;
     }
@@ -1373,8 +1369,8 @@ std::optional<ryzen::Layout> CoSearchDialog::preflight(Mode mode) {
         return std::nullopt;
     }
     if (!acAvailable()) return std::nullopt;
-    if (curvestate::current("cpu") != "stock" || scenes::gameSessions() > 0) {
-        QMessageBox::warning(this, tr("Search locked"), tr("Reset the CPU curve to stock and end game sessions before searching. Existing offsets must not be overwritten.")); return std::nullopt;
+    if (curvestate::current("cpu") != "stock") {
+        QMessageBox::warning(this, tr("Search locked"), tr("Reset the CPU curve to stock before searching. Existing offsets must not be overwritten.")); return std::nullopt;
     }
     // Require a stock record to avoid silently overwriting a saved curve.
     // On hardware with live readback, this record comes from a verified write.
@@ -1393,9 +1389,6 @@ std::optional<ryzen::Layout> CoSearchDialog::preflight(Mode mode) {
     // Only a per-core search writes by slot; the all-core one does not depend on the mapping.
     if (const QString why = mode == Mode::PerCore ? ryzen::slotMappingProblem(layout) : QString(); !why.isEmpty()) {
         QMessageBox::warning(this, tr("Core slots cannot be matched"), why); return std::nullopt;
-    }
-    if (mode == Mode::PerCore && !layout.parked.isEmpty()) {
-        QMessageBox::warning(this, tr("CCD parked"), tr("A CCD is parked by Optimizations: its cores cannot be tested alone. Unpark it first.")); return std::nullopt;
     }
     return layout;
 }
@@ -1682,7 +1675,7 @@ void CoSearchDialog::manageCrashGuards() {
 }
 
 void CoSearchDialog::measureThroughput(std::function<void(const QHash<int, int> &, int)> then) {
-    if (safeModeRequested_ || abort_) { then({}, -1); return; }
+    if (abort_) { then({}, -1); return; }
     if (deferMeasurement([this, then] { measureThroughput(then); })) return;
     static constexpr int PERF_SECONDS = 5;
     QStringList cpus;
@@ -1716,7 +1709,7 @@ void CoSearchDialog::measureThroughput(std::function<void(const QHash<int, int> 
         p->deleteLater();
         perfTest_ = nullptr;
         operations::notifyChanged();
-        if (!abort_ && !safeModeRequested_ && deferMeasurement([this, then] { measureThroughput(then); })) return;
+        if (!abort_ && deferMeasurement([this, then] { measureThroughput(then); })) return;
         then(*chunks, code);
     });
     connect(p, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus st) { (*finish)(st == QProcess::NormalExit ? code : -1); });
@@ -1760,23 +1753,23 @@ void CoSearchDialog::compareThroughput(std::function<void()> then) {
 }
 
 void CoSearchDialog::updateMeasurementPause() {
-    if (abort_ || safeModeRequested_) return;
+    if (abort_) return;
     // Unknown (no supply nodes, or a transient unreadable read) is not "on battery".
-    const bool onAc = scenes::onAc() != std::optional<bool>(false);
-    const bool profileMatches = sceneApplying_ || measurementProfile_.isEmpty()
+    const bool mains = onAc() != std::optional<bool>(false);
+    const bool profileMatches = measurementProfile_.isEmpty()
         || pp::currentProfile(pp::primaryHandler()) == measurementProfile_;
-    if (!pausedMeasurement_ && (!onAc || !profileMatches)) {
+    if (!pausedMeasurement_ && (!mains || !profileMatches)) {
         pausedMeasurement_ = true;
         watch_->stop();
         stopTest(SIGKILL);
         if (perfTest_) perfTest_->kill();
         resume_->show();
         stop_->setEnabled(true);
-        note(onAc ? tr("The power profile changed. Set it back to \"%1\" and select Resume benchmark to repeat the interrupted measurement.").arg(measurementProfile_)
+        note(mains ? tr("The power profile changed. Set it back to \"%1\" and select Resume benchmark to repeat the interrupted measurement.").arg(measurementProfile_)
                   : tr("Benchmark paused. Reconnect the charger and select Resume benchmark."), theme::WARN);
     }
     if (pausedMeasurement_)
-        resume_->setEnabled(onAc && !test_ && !perfTest_ && !applying_ && !sceneApplying_ && bool(resumeWork_));
+        resume_->setEnabled(mains && !test_ && !perfTest_ && !applying_ && bool(resumeWork_));
 }
 
 bool CoSearchDialog::deferMeasurement(std::function<void()> resume) {
@@ -1817,16 +1810,15 @@ void CoSearchDialog::restartInterruptedTrial() {
 }
 
 void CoSearchDialog::resumeMeasurement() {
-    if (!pausedMeasurement_ || !resume_->isEnabled() || scenes::onAc() == std::optional<bool>(false)) return;
+    if (!pausedMeasurement_ || !resume_->isEnabled() || onAc() == std::optional<bool>(false)) return;
     if (running_ && stopIfSuspended()) return;
     // Nothing here writes the platform profile: it has to be set back by hand.
     if (!measurementProfile_.isEmpty() && pp::currentProfile(pp::primaryHandler()) != measurementProfile_) {
         note(tr("The power profile is still not \"%1\". The benchmark is still paused.").arg(measurementProfile_), theme::WARN);
         return;
     }
-    if (running_ && (scenes::gameSessions() > 0 || scenes::activeScene() != startScene_
-        || ((trial_ || confirmPassed_) && curvestate::record("cpu") != expectedCurveRecord_))) {
-        reset(tr("Scene or CPU curve changed while the benchmark was paused."));
+    if (running_ && (trial_ || confirmPassed_) && curvestate::record("cpu") != expectedCurveRecord_) {
+        reset(tr("CPU curve changed while the benchmark was paused."));
         return;
     }
     pausedMeasurement_ = false;
@@ -1949,7 +1941,7 @@ void CoSearchDialog::offerResume() {
                "Neither resuming nor discarding the journal is safe until this is repaired."));
         return;
     }
-    // The journal's cores are the topology the search ran on. After a BIOS / SMT / CCD-parking change a
+    // The journal's cores are the topology the search ran on. After a BIOS / SMT / CCD change a
     // CCD/slot may have other logical CPUs, or be gone: the stress would load the wrong CPUs and a result
     // would be credited to the wrong physical core. (The crash guard above is keyed by CCD/slot, so it holds.)
     auto topology = [](QList<Core> cores) {
@@ -1958,7 +1950,7 @@ void CoSearchDialog::offerResume() {
         return cores;
     };
     if (topology(s->cores()) != topology(coresOf(ryzen::detect()))) {
-        unusable(tr("The CPU topology changed since this search started (BIOS, SMT or a parked CCD): its cores and "
+        unusable(tr("The CPU topology changed since this search started (BIOS, SMT or an offline CCD): its cores and "
                     "logical CPUs no longer match this machine."), true);
         return;
     }
@@ -2067,16 +2059,11 @@ void CoSearchDialog::offerResume() {
             || topology(s->cores()) != topology(coresOf(ryzen::detect()))) {
             QMessageBox::warning(this,tr("Resume CO search"),tr("Recovery journal or crash guards changed during review. Reopen the preview.")); return;
         }
-        if (scenes::gameSessions() > 0) {
-            QMessageBox::warning(this, tr("Search locked"), tr("End game sessions first."));
-            return;
-        }
         mode_->setCurrentIndex(mode_->findData(int(s->mode())));
         level_->setCurrentIndex(level_->findData(name(s->level())));
         limit_->setValue(s->limit());
         allStart_->setValue(s->tuning().allCoreStart);
         step_->setValue(s->tuning().step); refine_->setChecked(s->tuning().refine);
-        scene_->setCurrentIndex(std::max(0, scene_->findData(j.value("scene").toString())));
         attempts_ = j.value("attempts").toArray();
         peakMhz_.clear();
         const QJsonObject peaks = j.value("peaks").toObject();
@@ -2121,7 +2108,6 @@ void CoSearchDialog::offerResume() {
         trial_.reset();
         bootId_ = currentBoot;
         journalSnapshot_ = snapshot;
-        priorScene_ = j.value("prior_scene").toString();
         // Commit the RECOVERED state before any further SMU write; another abrupt reboot may now
         // safely resume from a state where the failed candidate is already excluded. A trial to run again
         // needs no new state: the journal on disk already holds it, pending.
@@ -2147,10 +2133,8 @@ void CoSearchDialog::offerResume() {
                     search_.reset(); replay_.reset();
                     note(tr("Recovery cancelled after stock reset; the journal is kept."), theme::WARN); return;
                 }
-                const QString keep = priorScene_;
                 replay_ = again;
                 launch();
-                priorScene_ = keep;
             }, 120000, [this] { note(tr("CPU helper timed out; waiting for its actual exit before continuing."), theme::WARN); });
         });
     };
@@ -2217,7 +2201,7 @@ void CoSearchDialog::launch() {
     // Confirmation and recovery reset may have taken time. Recheck the
     // recorded stock state, AC and game ownership before starting a trial.
     if (!acAvailable()) { replay_.reset(); return; }
-    if (privileged::resourceActive(QStringLiteral("ryzen-curve-optimizer-helper")) || scenes::gameSessions() > 0 || curvestate::current("cpu") != "stock") {
+    if (privileged::resourceActive(QStringLiteral("ryzen-curve-optimizer-helper")) || curvestate::current("cpu") != "stock") {
         replay_.reset();
         QMessageBox::warning(this,tr("Search locked"),tr("CPU curve or game tuning ownership changed before launch. No trial was started.")); return;
     }
@@ -2249,13 +2233,12 @@ void CoSearchDialog::launch() {
     running_ = true;
     abort_ = false;
     finished_ = false;
-    safeModeRequested_ = false;
     measurementProfile_.clear();
     operations::notifyChanged();
     cleanExit_ = false;
     suspendInterrupted_ = false;
     suspendBaselineNs_ = sysinfo::suspendOffsetNs();
-    for (QWidget *w : std::initializer_list<QWidget *>{go_, mode_, level_, limit_, scene_, verifyBtn_, guardsBtn_}) w->setEnabled(false);
+    for (QWidget *w : std::initializer_list<QWidget *>{go_, mode_, level_, limit_, verifyBtn_, guardsBtn_}) w->setEnabled(false);
     stop_->setEnabled(true);
     confirmPassed_ = false;
     curveRun_.clear();
@@ -2266,7 +2249,6 @@ void CoSearchDialog::launch() {
     updateEstimate();
     refreshTable();
     updateResultButtons();
-    priorScene_ = scenes::activeScene();
     guard_->start();
     const auto generation = trialGeneration_;
     cleanTime_.invalidate();
@@ -2275,10 +2257,9 @@ void CoSearchDialog::launch() {
     auto begin = [this, generation] {
         if (generation != trialGeneration_ || !running_ || resetting_) return;
         if (stopIfSuspended()) return;
-        if (abort_ || scenes::gameSessions() > 0) {
+        if (abort_) {
             reset(tr("Search cancelled before the first trial")); return;
         }
-        startScene_ = scenes::activeScene();
         measurementProfile_ = pp::currentProfile(pp::primaryHandler()).value_or(QString());
         note(tr("%1 search, %2 level, limit %3. Every tested candidate will be cleared afterward.")
                  .arg(search_->mode() == Mode::AllCore ? tr("All-core") : tr("Per-core"), name(search_->level())).arg(search_->limit()));
@@ -2307,10 +2288,7 @@ void CoSearchDialog::launch() {
             });
         });
     };
-    const QString scene = scene_->currentData().toString();
-    if (scene.isEmpty() || scene == priorScene_) { begin(); return; }
-    // This app has no scene engine: only "keep the current settings" can start a search.
-    reset(tr("Scenes are not available here; choose \"keep the current settings\"."));
+    begin();
 }
 
 void CoSearchDialog::step() {
@@ -2762,15 +2740,8 @@ void CoSearchDialog::cancel() {
         QTimer::singleShot(3000,this,[pending]{ if (pending && pending->state()!=QProcess::NotRunning) pending->kill(); });
         return;
     }  // its handler resets
-    if (applying_ || sceneApplying_) { note(tr("Waiting for in-flight write before resetting.")); return; }
+    if (applying_) { note(tr("Waiting for in-flight write before resetting.")); return; }
     reset(suspendInterrupted_ ? tr("Search interrupted by system suspend.") : tr("Cancelled by user / guard"));
-}
-
-void CoSearchDialog::stopForSafeMode() {
-    safeModeRequested_ = true;
-    finished_ = false;
-    confirmPassed_ = false;
-    cancel();
 }
 
 void CoSearchDialog::reset(const QString &reason) {
@@ -3008,16 +2979,15 @@ void CoSearchDialog::done(bool resetOk, const QString &reason) {
     finalizing_ = resetOk && !quitting_;
     running_ = false;
     resetting_ = false;
-    sceneApplying_ = false;
     replay_.reset();
     updateEstimate();
     trial_.reset();
-    if (resetOk) estimate_->setText(tr("Search load remaining: 0 s. Throughput comparison and scene restoration are separate."));
+    if (resetOk) estimate_->setText(tr("Search load remaining: 0 s. The throughput comparison is separate."));
     else estimate_->setText(tr("Remaining time unknown: stock reset was not confirmed."));
     operations::notifyChanged();
     if (quitting_) { releaseCpuLease(); return; }
     if (!resetOk) releaseCpuLease();
-    for (QWidget *w : std::initializer_list<QWidget *>{go_, mode_, level_, limit_, scene_, verifyBtn_, guardsBtn_}) w->setEnabled(!finalizing_);
+    for (QWidget *w : std::initializer_list<QWidget *>{go_, mode_, level_, limit_, verifyBtn_, guardsBtn_}) w->setEnabled(!finalizing_);
     stop_->setEnabled(false);
     refreshTable();
     updateResultButtons();
@@ -3069,18 +3039,12 @@ void CoSearchDialog::done(bool resetOk, const QString &reason) {
         finalizing_ = false;
         operations::notifyChanged();
         go_->setEnabled(!operationActive());
-        for (QWidget *w : std::initializer_list<QWidget *>{mode_, level_, limit_, scene_, verifyBtn_, guardsBtn_}) w->setEnabled(!operationActive());
+        for (QWidget *w : std::initializer_list<QWidget *>{mode_, level_, limit_, verifyBtn_, guardsBtn_}) w->setEnabled(!operationActive());
         updateEstimate();
-        estimate_->setText(tr("Search load remaining: 0 s. Throughput comparison and scene restoration are separate."));
+        estimate_->setText(tr("Search load remaining: 0 s. The throughput comparison is separate."));
         updateResultButtons();
     };
-    auto restoreScene = [this, finishRestoration] {
-        if (scenes::activeScene() == priorScene_) { finishRestoration(); return; }
-        if (priorScene_.isEmpty()) { note(tr("No scene was active before the search: the CO search scene stays applied.")); finishRestoration(); return; }
-        note(tr("Previous scene restoration could not be started."), theme::WARN);
-        finishRestoration();
-    };
-    // Stock run now, under the same scene and on a CPU as warm as the curve's run; the scene changes after it.
-    if (!curveRun_.isEmpty() && !safeModeRequested_) { guard_->start(); compareThroughput(restoreScene); }
-    else restoreScene();
+    // Stock run now, on a CPU as warm as the curve's run.
+    if (!curveRun_.isEmpty()) { guard_->start(); compareThroughput(finishRestoration); }
+    else finishRestoration();
 }

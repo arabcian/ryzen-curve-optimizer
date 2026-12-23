@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
         CHECK(r && r->cpu == 13 && r->bank == 6 && r->coreUnit && !r->uncorrected);
         r = fromKernelText("[Hardware Error]: CPU:2 (19:61:2) MC17_STATUS[-|UE|MiscV|AddrV|PCC|-|SyndV|-|-|-]: 0xbea0000000000108", "boot-kernel");
         CHECK(r && r->cpu == 2 && r->bank == 17 && !r->coreUnit && r->uncorrected);  // memory controller: shared
-        r = fromKernelText("watchdog: BUG: soft lockup - CPU#7 stuck for 22s! [centurion-cpust:1234]", "watch-kernel");
+        r = fromKernelText("watchdog: BUG: soft lockup - CPU#7 stuck for 22s! [ryzen-cpustress:1234]", "watch-kernel");
         CHECK(r && r->kind == "lockup" && r->cpu == 7);
         r = fromKernelText("NMI watchdog: Watchdog detected hard LOCKUP on cpu 9", "pstore");
         CHECK(r && r->kind == "lockup" && r->cpu == 9);

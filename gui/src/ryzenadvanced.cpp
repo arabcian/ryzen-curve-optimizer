@@ -505,14 +505,6 @@ void RyzenAdvanced::setMode(const QString &mode) {
     if (updateMode(mode) && !active()) activation_->request();
 }
 
-void RyzenAdvanced::contextChanged() {
-    if (readMode_) updateMode(readMode_());
-    if (active()) return;
-    invalidate();
-    refresh();
-    activation_->request();
-}
-
 void RyzenAdvanced::retryPending() {
     if (pendingBusy_ && !busy_() && !active() && tabs_->isVisible()) activation_->request();
 }

@@ -83,7 +83,7 @@ CpuStressBox::CpuStressBox(std::function<bool()> canStart, QWidget *parent)
             .toHtmlEscaped()));
     intro->setWordWrap(true);
     root->addWidget(intro);
-    testcard::head(root, QStringLiteral("cpu"), intro,
+    testcard::head(root, intro,
                    tr("Looks for the core that fails at its offset. An unstable offset can freeze or reset the machine."));
     klogNote_ = new QLabel(QStringLiteral("<span style='color:%1'>%2</span>").arg(theme::MUTED,
         tr("The kernel log could not be read: machine checks and lockups are not counted, only wrong results.").toHtmlEscaped()));

@@ -467,8 +467,7 @@ fn run() -> Value {
         };
         if out["unchanged"] == true { return out; }
         let rec = |state: &str| ryzen_curve_optimizer_helper::ocjournal::record_values("cpu_co", state, values.as_ref());
-        // Curve journal (Health → Curve stability). A saved profile applied by name (scenes, tray) is
-        // journalled by that name, like the Intel and NVIDIA helpers, so the curve guard can offer it back.
+        // Curve journal. A saved profile applied by name is journalled by that name.
         match (op, profile) {
             ("reset", _) => ryzen_curve_optimizer_helper::ocjournal::record("cpu_co", "reset"),
             ("set_coall", p) => match (params.get("value").and_then(Value::as_i64), p) {

@@ -10,7 +10,7 @@
 // NotificationClosed), and a replacement takes over that state. It went to the history without a
 // popup, and so did every later message on the topic. Post a fresh notification and respect the desktop popup policy.
 //
-// `image` (a scene or power mode picture) travels in the call itself, as the "image-data" hint; without one the
+// `image` travels in the call itself, as the "image-data" hint; without one the
 // server shows the application's icon.
 //
 // Actions only do their work; they never raise the window (the "Details" action does that itself).

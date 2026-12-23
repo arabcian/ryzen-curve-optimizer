@@ -1,8 +1,6 @@
 #include "operationevents.h"
 #include "presetstorage.h"
 #include "unlock.h"
-#include "scenes.h"
-#include "navigationtargets.h"
 #include <algorithm>
 #include <memory>
 #include <QFontMetrics>
@@ -86,9 +84,8 @@ static constexpr int COLS = 7;  // Slot, Offset, Disable, CPPC, MHz, V, W
 static QString helperPath() { return privileged::helperPath(QStringLiteral("ryzen-curve-optimizer-helper")); }
 
 // Whether a core's list position is its SMU slot on this CCD. An offline CPU cannot shift a CCD that still
-// lists all its cores (SMT off), and a parked CCD shows no telemetry.
+// lists all its cores (SMT off).
 static bool slotsMapped(const ryzen::Layout &layout, int ccd) {
-    if (layout.parked.contains(ccd)) return true;
     ryzen::Layout one;
     one.cores[ccd] = layout.cores.value(ccd);
     if (one.cores[ccd].size() != SLOTS_PER_CCD) one.offline = layout.offline;
@@ -128,7 +125,7 @@ static QList<int> expandCpuList(const QString &s) {
 
 // Stable identity of an L3 domain: cache/index3/id (derived from the APIC ID, i.e. the
 // physical die position) plus its size. Independent of which CPUs happen to be online and of
-// every Optimizations knob (x3d_mode, EPP, boost... change CPPC/frequency, never the APIC ID).
+// every tuning knob (x3d_mode, EPP, boost... change CPPC/frequency, never the APIC ID).
 struct L3Info { int id = -1, kib = 0; };
 static L3Info l3Info(const QString &cpuDir) {
     const QDir cache(cpuDir + "/cache");
@@ -147,8 +144,8 @@ static L3Info l3Info(const QString &cpuDir) {
     return {};
 }
 
-// Per-boot record of each CPU's L3 identity. An offline CPU (parked CCD, SMT off, mid hot-plug)
-// has no cache/ directory, so without this a GUI started while a CCD is parked could only order
+// Per-boot record of each CPU's L3 identity. An offline CPU (CCD offline, SMT off, mid hot-plug)
+// has no cache/ directory, so without this a GUI started while a CCD is offline could only order
 // CCDs by CPU number, which is not the SMU's die order. Kept in the user's runtime dir (tmpfs)
 // and tied to boot_id, since APIC IDs are only fixed for one boot.
 static QString topoCachePath() {
@@ -189,18 +186,6 @@ static std::optional<QString> l3Shared(const QString &cpuDir) {
         if (pp::readText(cache.filePath(idx) + "/level") == QStringLiteral("3"))
             return pp::readText(cache.filePath(idx) + "/shared_cpu_list");
     return std::nullopt;
-}
-
-QList<int> ryzen::parkedCpus() {
-    // Written by tune-helper (root) when it parks a CCD; valid while all its CPUs are offline.
-    QFile f(QStringLiteral("/run/ryzen-curve-optimizer/tune/ccd-park.json"));
-    if (!f.open(QIODevice::ReadOnly) || f.size() > 4096) return {};
-    QList<int> cpus;
-    for (const auto &v : QJsonDocument::fromJson(f.readAll()).object().value("cpus").toArray()) cpus << v.toInt();
-    const QList<int> online = expandCpuList(pp::readText(QStringLiteral("/sys/devices/system/cpu/online")).value_or(QString()));
-    if (cpus.isEmpty() || std::any_of(cpus.begin(), cpus.end(), [&](int c) { return online.contains(c); })) return {};
-    std::sort(cpus.begin(), cpus.end());
-    return cpus;
 }
 
 static std::pair<int, int> cpuFamilyModel() {
@@ -256,20 +241,14 @@ ryzen::Layout ryzen::detect() {
         std::sort(g.begin(), g.end());
         groups << g;
     }
-    // A parked CCD has no online CPU, so sysfs no longer lists it: add it back
-    // from the park record so it keeps its slot in the grid (shown greyed out).
-    const QList<int> parked = parkedCpus();
-    if (!parked.isEmpty() && std::none_of(groups.begin(), groups.end(), [&](const QList<int> &g) {
-            return std::any_of(parked.begin(), parked.end(), [&](int c) { return g.contains(c); }); }))
-        groups << parked;
     if (dirty) saveTopoCache(info);
-    // Present CPUs that are offline without belonging to the parked CCD: their cores are missing from
+    // Present CPUs that are offline: their cores are missing from
     // the lists below, which shifts every later core's position (= its assumed SMU slot).
     if (!online.isEmpty())
         for (int c : expandCpuList(pp::readText(sys.filePath("present")).value_or(QString())))
-            if (!online.contains(c) && !parked.contains(c)) out.offline << c;
+            if (!online.contains(c)) out.offline << c;
     // Order by L3 id (the die order the SMU's CO slots follow). Offline CPUs take their id from
-    // the per-boot record, so a parked CCD keeps its place even in a freshly started GUI.
+    // the per-boot record, so an offline CCD keeps its place even in a freshly started GUI.
     auto keyOf = [&](const QList<int> &g) {
         for (int c : g) if (info.value(c).id >= 0) return info.value(c).id;
         return -1;
@@ -294,15 +273,6 @@ ryzen::Layout ryzen::detect() {
         if (kib > 0) out.l3Kib[ccd] = kib;
     }
     for (int ccd = 0; ccd < groups.size(); ++ccd) {
-        if (groups[ccd] != parked) continue;
-        // Offline CPUs have no topology/: pair thread i with i + n/2 when the die has SMT.
-        out.parked.insert(ccd);
-        const int n = parked.size(), cores = n > SLOTS_PER_CCD ? n / 2 : n;
-        for (int i = 0; i < cores; ++i)
-            out.cores[ccd].append({n > SLOTS_PER_CCD ? QList<int>{parked[i], parked[i + cores]} : QList<int>{parked[i]}, std::nullopt, std::nullopt});
-    }
-    for (int ccd = 0; ccd < groups.size(); ++ccd) {
-        if (out.parked.contains(ccd)) continue;
         // Physical core = its online SMT siblings; offline siblings (SMT off)
         // must not become extra "cores" and shift the slot numbering.
         QList<QList<int>> phys;
@@ -332,7 +302,6 @@ ryzen::Layout ryzen::detect() {
 QString ryzen::slotMappingProblem(const Layout &layout) {
     std::vector<slotmap::CoreIds> ccds;
     for (auto it = layout.cores.cbegin(); it != layout.cores.cend(); ++it) {
-        if (layout.parked.contains(it.key())) continue;
         slotmap::CoreIds ids;
         for (const PhysCore &c : it.value()) ids.push_back(c.coreId);
         ccds.push_back(std::move(ids));
@@ -377,7 +346,7 @@ RyzenTab::RyzenTab(QWidget *parent) : QWidget(parent), layout_(ryzen::detect()) 
     // The Curve Optimizer monitor runs only while its own page is shown, not behind SMU Telemetry.
     connect(tabs, &QTabWidget::currentChanged, this, [this] { QTimer::singleShot(0, this, &RyzenTab::updateCurveMonitor); });
     auto *root = new QVBoxLayout(curveControls_);
-    trial_ = new TrialBar(QStringLiteral("ryzen/trial"), TrialBar::Mode::Helper);
+    trial_ = new TrialBar(QStringLiteral("ryzen/trial"));
     const auto driver = pp::readText(QStringLiteral("/sys/kernel/ryzen_smu_drv/codename")).value_or(QString());
     advanced_ = new RyzenAdvanced(tabs,outer,driver,[this](QJsonObject request,RyzenAdvanced::Reply reply) {
         privileged::runUntilExit(helperPath(),request,advanced_,[reply](const privileged::Result &r) {
@@ -417,7 +386,7 @@ RyzenTab::RyzenTab(QWidget *parent) : QWidget(parent), layout_(ryzen::detect()) 
         t->setWordWrap(true);
         noticeLayout->addWidget(t);
     }
-    mapNote_ = new QLabel;  // text and visibility: updateParked()
+    mapNote_ = new QLabel;  // text and visibility: refreshLayout()
     mapNote_->setWordWrap(true);
     mapNote_->hide();
     noticeLayout->addWidget(mapNote_);
@@ -444,7 +413,6 @@ RyzenTab::RyzenTab(QWidget *parent) : QWidget(parent), layout_(ryzen::detect()) 
     pl->addWidget(caption);
     profileCombo_ = new QComboBox;
     profileCombo_->setToolTip(tr("✓ Saved profile"));
-    navigationtargets::mark(profileCombo_, QStringLiteral("ryzen.profile"), QStringLiteral("Curve profile"), QStringLiteral("CO profil"));
     profileCombo_->setMinimumWidth(160);
     auto *bLoad = new QPushButton(tr("Load")), *bSave = new QPushButton(tr("Save")), *bDel = new QPushButton(tr("Delete"));
     bDel->setObjectName("btnDanger");
@@ -498,7 +466,6 @@ RyzenTab::RyzenTab(QWidget *parent) : QWidget(parent), layout_(ryzen::detect()) 
     auto *al = new QHBoxLayout(acBox);
     al->addWidget(new QLabel(tr("Offset:")));
     coall_ = new QLineEdit;
-    navigationtargets::mark(coall_, QStringLiteral("ryzen.coall"), QStringLiteral("All-Core Offset"), QStringLiteral("curve optimizer undervolt tüm çekirdek ofset"));
     coall_->setPlaceholderText(QStringLiteral("%1 … %2").arg(CO_MIN).arg(CO_MAX));
     coall_->setFixedWidth(96);
     coall_->setAlignment(Qt::AlignCenter);
@@ -512,7 +479,6 @@ RyzenTab::RyzenTab(QWidget *parent) : QWidget(parent), layout_(ryzen::detect()) 
     al->addStretch();
     // The search sits with the all-core controls, as the secondary action.
     auto *coSearch = new QPushButton(tr("CO Search…"));
-    navigationtargets::mark(coSearch, QStringLiteral("ryzen.search"), QStringLiteral("CO Search"), QStringLiteral("stability kararlılık undervolt arama"));
     coSearch->setToolTip(tr("CO Search (experimental): all-core or per-core offset search with 60-second CPU cycles; "
                             "the curve is reset to stock afterwards and the result saved as a profile."));
     connect(coSearch, &QPushButton::clicked, this, [this] {
@@ -543,7 +509,6 @@ RyzenTab::RyzenTab(QWidget *parent) : QWidget(parent), layout_(ryzen::detect()) 
     auto *coreBox = box(tr("Per-Core Offsets"), "box_green");
     glyphs::title(coreBox, "cores");
     coreBox->setToolTip(tr("Fixed SMU slot layout: a slot number is the hardware's own, not the OS core number."));
-    navigationtargets::mark(coreBox, QStringLiteral("ryzen.coper"), QStringLiteral("Per-Core Offsets"), QStringLiteral("CCD SMU core çekirdek ofset"));
     auto *cl = new QVBoxLayout(coreBox);
     cl->setSpacing(5);
     auto *hdr = new QHBoxLayout;
@@ -686,17 +651,7 @@ RyzenTab::RyzenTab(QWidget *parent) : QWidget(parent), layout_(ryzen::detect()) 
     auto *cards = coreCards_ = new QHBoxLayout;
     cards->setSpacing(8);
     // The CCD cards (about 150 widgets with their own style sheets) are made when the Curve Optimizer page is
-    // first shown, or when something reads or fills the slots first: ensureCores(). Until then the slots stay
-    // findable in the setting search through bare anchors with the same ids.
-    for (int ccd = 0; ccd < ccdCount_; ++ccd)
-        for (int s = 0; s < SLOTS_PER_CCD; ++s) {
-            auto *anchor = new QWidget;
-            anchor->hide();
-            navigationtargets::mark(anchor, QStringLiteral("ryzen.ccd.%1.slot.%2").arg(ccd).arg(s),
-                tr("CCD %1 / SMU slot %2").arg(ccd).arg(s), slotHint(layout_, ccd, s) + QStringLiteral(" CO per-core çekirdek ofset"));
-            cards->addWidget(anchor);
-            slotAnchors_.append(anchor);
-        }
+    // first shown, or when something reads or fills the slots first: ensureCores().
 
     auto *gridHost = new QWidget;
     gridHost->setObjectName("ryzenGrid");
@@ -733,7 +688,7 @@ RyzenTab::RyzenTab(QWidget *parent) : QWidget(parent), layout_(ryzen::detect()) 
     reloadProfiles();
     refreshLock_(unlock::Manager::instance().unlocked());
     for (int c = 0; c < ccdCount_; ++c) activeCcds_.insert(c);
-    updateParked();
+    refreshLayout();
 
     log(tr("%1 CCD(s), %2 fixed SMU slots each (%3 total).").arg(ccdCount_).arg(SLOTS_PER_CCD).arg(ccdCount_ * SLOTS_PER_CCD));
     if (!layout_.ccdCount) log(tr("CCD topology could not be read from sysfs — assuming %1 CCDs. Verify before applying.").arg(CCD_FALLBACK), "err");
@@ -785,16 +740,11 @@ void meter(QLabel *label, double value, double peak) {
 }
 }
 
-// Builds the CCD cards once (see the constructor): the slot rows replace their search anchors, then the cards
-// take the lock, parking and CPPC state the rest of the page already shows.
+// Builds the CCD cards once (see the constructor); then the cards
+// take the lock and CPPC state the rest of the page already shows.
 void RyzenTab::ensureCores() {
     if (coresBuilt_) return;
     coresBuilt_ = true;
-    for (QWidget *anchor : std::as_const(slotAnchors_)) {
-        navigationtargets::forget(anchor);
-        delete anchor;
-    }
-    slotAnchors_.clear();
     const char *const accents[] = {theme::OK, theme::ACCENT, theme::PURPLE, theme::INFO};
     slots_.reserve(ccdCount_ * SLOTS_PER_CCD);
     for (int ccd = 0; ccd < ccdCount_; ++ccd) {
@@ -859,7 +809,7 @@ void RyzenTab::ensureCores() {
             h->setProperty("role", "muted");
             h->setAlignment(Qt::AlignCenter);
             if (c == 3) h->setToolTip(tr("Firmware preferred-core rank of each core (CPPC highest_perf).\n"
-                "On X3D chips the 3D V-Cache mode (Optimizations) changes these ranks; the column always shows\n"
+                "On X3D chips the 3D V-Cache mode changes these ranks; the column always shows\n"
                 "the frequency-mode ranking (recorded in frequency mode, reused in cache mode)."));
             if (c == 4) h->setToolTip(tr("Effective clock (APERF/MPERF, /proc/cpuinfo), highest thread of the core."));
             if (c == 5) h->setToolTip(tr("Requested core voltage from the VID (needs 'VID + power')."));
@@ -881,8 +831,6 @@ void RyzenTab::ensureCores() {
             g->addWidget(id, r, 0, Qt::AlignCenter);
 
             auto *e = new QLineEdit;
-            navigationtargets::mark(e, QStringLiteral("ryzen.ccd.%1.slot.%2").arg(ccd).arg(s),
-                tr("CCD %1 / SMU slot %2").arg(ccd).arg(s), cpuHint + QStringLiteral(" CO per-core çekirdek ofset"));
             e->setPlaceholderText(QStringLiteral("–"));
             e->setMinimumWidth(std::max(72, e->fontMetrics().horizontalAdvance(QString::number(CO_MIN)) + 18));
             e->setMinimumHeight(std::max(24, e->fontMetrics().height() + 6));
@@ -940,7 +888,7 @@ void RyzenTab::ensureCores() {
         fitOffsetRow();
     }, Qt::QueuedConnection);
     refreshLock_(unlock::Manager::instance().unlocked());
-    updateParked();
+    refreshLayout();
 }
 
 void RyzenTab::log(const QString &msg, const QString &level) {
@@ -1024,14 +972,12 @@ void RyzenTab::refreshWriteButtons() {
     for (QPushButton *p : std::as_const(applyButtons_))
         p->setEnabled(!busy_ && !privileged::coSearchActive() && (!advanced_->active() || p->property("coRecovery").toBool()) && (!p->property("requiresUnlock").toBool() || unlocked)
                       && (!p->property("savedProfileAction").toBool() || !profileCombo_->currentData().toString().isEmpty())
-                      && (!p->property("perCoreAction").toBool() || ryzen::perCoreSupported())
-                      && (p != perCoreApply_ || parkedNow_.isEmpty()));
+                      && (!p->property("perCoreAction").toBool() || ryzen::perCoreSupported()));
 }
 
 // Why the per-core table cannot be applied, or what applying it also does.
 void RyzenTab::updateCoreNote() {
     const QString text = !ryzen::perCoreSupported() ? tr("Per-core offsets are not supported on this processor; the table is for monitoring only.")
-        : !parkedNow_.isEmpty() ? tr("Bring the parked CCD online first.")
         : !activeCcds_.isEmpty() && activeCcds_.size() < ccdCount_ ? tr("Applying sets the other CCDs to 0.") : QString();
     coreNote_->setText(text);
     coreNote_->setVisible(!text.isEmpty());
@@ -1110,11 +1056,9 @@ static QString fieldProblem(const QString &label, const QString &text) {
 bool RyzenTab::applyPerCore(std::function<void()> then, bool preview) {
     QJsonArray entries;
     QStringList problems;
-    int skipped = 0, parkedSkipped = 0;
-    updateParked();
-    if (!preview && !parkedNow_.isEmpty()) { log(tr("Bring the parked CCD online first."), "err"); return false; }
+    int skipped = 0;
+    refreshLayout();
     for (Slot *s : activeSlots()) {
-        if (parkedNow_.contains(s->ccd)) { parkedSkipped += parse(*s).first == Parse::Ok; continue; }
         const auto [st, v] = parse(*s);
         switch (st) {
         case Parse::Disabled: ++skipped; break;
@@ -1130,7 +1074,6 @@ bool RyzenTab::applyPerCore(std::function<void()> then, bool preview) {
         return false;
     }
     if (entries.isEmpty()) { QMessageBox::information(this, tr("No Input"), tr("No per-core values have been entered.")); return false; }
-    if (parkedSkipped) log(tr("Skipping %1 slot(s) on the parked CCD (kept in the profile).").arg(parkedSkipped), "cmd");
     if (skipped) log(tr("%1 disabled slot(s) not sent; their offsets return to 0.").arg(skipped));
     QJsonObject params = namedProfile(QStringLiteral("set_coper_batch"));
     params["entries"] = entries;
@@ -1154,10 +1097,7 @@ bool RyzenTab::runOp(const QString &op, const QJsonObject &params, std::function
         if (mostNegative < ryzen::ExtremeThreshold) writeParams["allow_extreme"] = true;
     }
     const bool timed = applying && trial_->wanted();
-    if (timed) {
-        updateParked();
-        if (!parkedNow_.isEmpty()) { log(tr("Bring the parked CCD online first."), "err"); return false; }
-    }
+    if (timed) refreshLayout();
     if (!preview) ++coFieldRevision_;
     const quint64 revision = coFieldRevision_;
     log(tr("Sending '%1' via pkexec... (you may be prompted for a password)").arg(op), "cmd");
@@ -1322,7 +1262,6 @@ void RyzenTab::saveProfile() {
     const auto session = unlock::Manager::instance().writeSession();
     if (!session) return;
     if (!profilesReady_) { QMessageBox::critical(this, tr("Save Error"), tr("Profile directory is not writable:\n%1").arg(ryzen::profilesDir())); return; }
-    // Scenes, the tray and game mode ignore the all-core value when the profile has per-core offsets.
     bool saveAllCore = true, savePerCore = true;
     if (advanced_->includeOffsets()) {
         QStringList problems{fieldProblem(tr("All-core"), coall_->text())};
@@ -1376,7 +1315,7 @@ void RyzenTab::saveProfile() {
         }
     }
     if (QFile old(path); advanced_->includeOffsets() && op != QLatin1String("set_coall") && old.open(QIODevice::ReadOnly) && old.size() <= 256 * 1024) {
-        // A parked CCD is not in the grid: overwriting must not drop its offsets.
+        // An offline CCD is not in the grid: overwriting must not drop its offsets.
         QJsonArray cores = state.value("cores").toArray();
         for (const auto &v : QJsonDocument::fromJson(old.readAll()).object().value("cores").toArray())
             if (v.toObject().value("ccd").toInt() >= ccdCount_) cores.append(v);
@@ -1552,8 +1491,6 @@ bool RyzenTab::applyNamedProfile(const QString &name) {
     return true;
 }
 
-// ── parked CCD (Optimizations → Park a CCD) ─────────────────────────────────
-
 void RyzenTab::fitCoreScroll() {
     if (!coreScroll_ || !coreGrid_) return;
     // A tab that has not been shown yet keeps the sizes its layouts and layout items cached
@@ -1614,7 +1551,6 @@ void RyzenTab::changeEvent(QEvent *e) {
     }
 }
 
-void RyzenTab::refreshAdvanced() { advanced_->contextChanged(); }
 
 void RyzenTab::showEvent(QShowEvent *e) {
     QWidget::showEvent(e);
@@ -1628,7 +1564,7 @@ void RyzenTab::updateCurveMonitor() {
         return;
     }
     updateVerified();
-    updateParked();
+    refreshLayout();
     // Selecting the CPU page after loading a mixed profile must not replace its offsets.
     if (loadedName_.isEmpty() && !liveOffsetsCurrent()) {
         if (coallEdited_ || slotsEdited_)
@@ -1764,28 +1700,14 @@ void RyzenTab::refreshLiveOffsets() {
 
 RyzenTab::~RyzenTab() { stopMsrStream(); }
 
-void RyzenTab::updateParked() {
-    // The layout was read once at construction; hot-plug (park, SMT) or an early start can leave
+void RyzenTab::refreshLayout() {
+    // The layout was read once at construction; hot-plug (CCD, SMT) or an early start can leave
     // it stale. Re-read it; the CPU->CCD mapping comes from L3 ids only, never from CPPC.
     {
         const ryzen::Layout fresh = ryzen::detect();
         if (fresh.ccdCount == layout_.ccdCount) layout_ = fresh;
     }
-    const QList<int> parked = ryzen::parkedCpus();
-    parkedNow_.clear();
     for (int ccd = 0; ccd < ccdCount_; ++ccd) {
-        QList<int> cpus;
-        for (const auto &pc : layout_.cores.value(ccd)) cpus << pc.cpus;
-        const bool isParked = !parked.isEmpty() && !cpus.isEmpty()
-                              && std::all_of(cpus.begin(), cpus.end(), [&](int c) { return parked.contains(c); });
-        if (isParked) parkedNow_.insert(ccd);
-        if (QWidget *card = ccdColumns_.value(ccd)) {
-            card->setEnabled(!isParked);
-            card->setToolTip(isParked ? tr("CCD%1 is parked (offline) by Optimizations. Its offsets are kept in the "
-                                                       "profile. Per-core offsets cannot be applied until it is back online.").arg(ccd) : QString());
-        }
-        if (QLabel *t = ccdTitles_.value(ccd))
-            t->setText(isParked ? ccdName(ccd) + QStringLiteral("  · ") + tr("parked") : ccdName(ccd));
         for (const Slot &s : std::as_const(slots_)) {
             if (s.ccd != ccd) continue;
             s.row->setToolTip(tr("Fixed SMU slot %1 of CCD%2 (hardware addressing, not the OS core id)\n").arg(s.slot).arg(ccd) +
@@ -1881,13 +1803,10 @@ void RyzenTab::refreshCppc() {
         QList<std::optional<int>> live, snap;
         for (int i = 0; i < cores.size(); ++i) {
             auto &c = cores[i];
-            if (parkedNow_.contains(ccd)) c.highestPerf.reset();
-            else {
-                bool ok = false;
-                const int hp = pp::readText(QStringLiteral("/sys/devices/system/cpu/cpu%1/acpi_cppc/highest_perf").arg(c.cpus.first()))
-                                   .value_or(QString()).toInt(&ok);
-                c.highestPerf = ok ? std::optional(hp) : std::nullopt;
-            }
+            bool ok = false;
+            const int hp = pp::readText(QStringLiteral("/sys/devices/system/cpu/cpu%1/acpi_cppc/highest_perf").arg(c.cpus.first()))
+                               .value_or(QString()).toInt(&ok);
+            c.highestPerf = ok ? std::optional(hp) : std::nullopt;
             live << c.highestPerf;
             const QJsonValue b = base.value(QStringLiteral("%1.%2").arg(ccd).arg(i));
             snap << (b.isDouble() ? std::optional(b.toInt()) : std::nullopt);
@@ -1963,9 +1882,9 @@ void RyzenTab::refreshCppc() {
                            .arg(useSnap ? tr("recorded") : tr("CCD rank sets exchanged")).arg(*lv);
             if (isTied)
                 tip += tr("\n= cache mode gives these cores the same rank, so their order is not known yet.\n"
-                          "One visit to frequency mode (Optimizations) records it.");
+                          "One visit to frequency mode records it.");
             if (unresolved && v)
-                tip += tr("\n↑ = live cache-mode value (the other CCD is not readable, e.g. parked).");
+                tip += tr("\n↑ = live cache-mode value (the other CCD is not readable, e.g. offline).");
             s.cppc->setToolTip(tip + (ranked ? tr("\n★ marks the two best on this CCD.") : tr("\nAll cores report the same rank.")));
         }
     }
@@ -2010,15 +1929,13 @@ void RyzenTab::monitorTick() {
             }
         }
     }
-    // Parking changes behind this page's back (scene, tray): Apply Per-Core follows it.
-    if (ryzen::parkedCpus().isEmpty() != parkedNow_.isEmpty()) updateParked();
     double maxMhz = 0;
     for (const auto &cores : std::as_const(layout_.cores))
         for (const auto &core : cores) for (int c : core.cpus) maxMhz = std::max(maxMhz, mhz.value(c));
     peakMhz_ = std::max(peakMhz_, maxMhz);
     for (const Slot &s : std::as_const(slots_)) {
         const auto cores = layout_.cores.value(s.ccd);
-        const ryzen::PhysCore *pc = s.slot < cores.size() && !parkedNow_.contains(s.ccd) && slotsMapped(layout_, s.ccd) ? &cores[s.slot] : nullptr;
+        const ryzen::PhysCore *pc = s.slot < cores.size() && slotsMapped(layout_, s.ccd) ? &cores[s.slot] : nullptr;
         double m = 0;
         if (pc) for (int c : pc->cpus) m = std::max(m, mhz.value(c));
         s.mhz->setText(m > 0 ? QString::number(m, 'f', 0) : QStringLiteral("–"));
@@ -2064,13 +1981,13 @@ void RyzenTab::showMsr(const QJsonObject &s) {
     QHash<int, double> ccdW;
     for (auto it = layout_.cores.cbegin(); it != layout_.cores.cend(); ++it)
         for (const auto &core : it.value())
-            if (const auto w = coreWatts(core); w.isDouble() && !parkedNow_.contains(it.key())) {
+            if (const auto w = coreWatts(core); w.isDouble()) {
                 ccdW[it.key()] += w.toDouble();
                 peakWatts_ = std::max(peakWatts_, w.toDouble());
             }
     for (const Slot &sl : std::as_const(slots_)) {
         const auto cores = layout_.cores.value(sl.ccd);
-        const ryzen::PhysCore *pc = sl.slot < cores.size() && !parkedNow_.contains(sl.ccd) && slotsMapped(layout_, sl.ccd) ? &cores[sl.slot] : nullptr;
+        const ryzen::PhysCore *pc = sl.slot < cores.size() && slotsMapped(layout_, sl.ccd) ? &cores[sl.slot] : nullptr;
         double v = 0;
         std::optional<double> w;
         if (pc) {
@@ -2247,7 +2164,7 @@ void RyzenTab::recordSample(const QJsonObject &sample) {
 }
 
 void RyzenTab::startMsrStream() {
-    if (msrStream_ || qEnvironmentVariableIsSet("RCO_PGO_TRAIN")) return;
+    if (msrStream_) return;
     QString pkexec;
     for (const char *c : {"/usr/bin/pkexec", "/bin/pkexec"})
         if (QFileInfo(QString::fromLatin1(c)).isFile()) { pkexec = QString::fromLatin1(c); break; }

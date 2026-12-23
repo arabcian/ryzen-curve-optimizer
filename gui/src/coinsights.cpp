@@ -35,11 +35,4 @@ QList<int> rankAnomalies(const QList<int> &ranks, const QList<int> &values) {
     return out;
 }
 
-int etaMinutes(int elapsedMin, int coresDone, int coresTotal, int fallbackTotalMin, bool verificationLeft) {
-    const int verify = verificationLeft ? cosearch::VERIFY_SECONDS / 60 : 0;
-    if (coresDone <= 0) return std::max(0, fallbackTotalMin - elapsedMin);
-    const int left = std::max(0, coresTotal - coresDone);
-    return int(double(elapsedMin) / coresDone * left + 0.5) + verify;
-}
-
 }  // namespace coinsights

@@ -142,18 +142,6 @@ kabuk sözdizimi veya çalışma klasörü için sh -c "cd ~/klasör &amp;&amp; 
             <translation>Kendi testiniz:</translation>
         </message>
         <message>
-            <source>Scene applied for the search: set it to the power level you will use every day, since the
-offsets a CPU holds depend on the clocks and temperatures that level gives. Scenes that apply
-a CPU curve profile are not offered. The previous scene is applied again afterwards.</source>
-            <translation>Arama için uygulanan sahne: bunu her gün kullanacağınız güç seviyesine ayarlayın, çünkü
-bir işlemcinin tutabildiği ofsetler o seviyenin verdiği saat hızlarına ve sıcaklıklara bağlıdır. İşlemci
-eğri profili uygulayan sahneler sunulmaz. Önceki sahne sonrasında yeniden uygulanır.</translation>
-        </message>
-        <message>
-            <source>CO search scene:</source>
-            <translation>CO arama sahnesi:</translation>
-        </message>
-        <message>
             <source>Completed search cores</source>
             <translation>Araması tamamlanan çekirdekler</translation>
         </message>
@@ -250,10 +238,6 @@ eğri profili uygulayan sahneler sunulmaz. Önceki sahne sonrasında yeniden uyg
             <translation>CO Search işlem günlüğü</translation>
         </message>
         <message>
-            <source>Scene or game tuning ownership changed; cancelling search.</source>
-            <translation>Sahne veya oyun ayarı sahipliği değişti; arama iptal ediliyor.</translation>
-        </message>
-        <message>
             <source>CPU curve was changed externally during this trial; cancelling.</source>
             <translation>İşlemci eğrisi bu deneme sırasında dışarıdan değiştirildi; iptal ediliyor.</translation>
         </message>
@@ -340,10 +324,6 @@ eğri profili uygulayan sahneler sunulmaz. Önceki sahne sonrasında yeniden uyg
         <message>
             <source>Disabled in the preset, unticked (stay at stock): %1</source>
             <translation>Preset'te devre dışı, işareti kaldırıldı (stock kalır): %1</translation>
-        </message>
-        <message>
-            <source>(keep the current settings)</source>
-            <translation>(mevcut ayarları koru)</translation>
         </message>
         <message>
             <source>On battery</source>
@@ -694,8 +674,8 @@ CPPC: daha düşük sıralı her çekirdekten daha derinde; en iyi çekirdek iç
             <translation>Aranıyor</translation>
         </message>
         <message>
-            <source>Reset the CPU curve to stock and end game sessions before searching. Existing offsets must not be overwritten.</source>
-            <translation>Aramadan önce işlemci eğrisini stoka sıfırlayın ve oyun oturumlarını bitirin. Mevcut ofsetlerin üzerine yazılmamalıdır.</translation>
+            <source>Reset the CPU curve to stock before searching. Existing offsets must not be overwritten.</source>
+            <translation>Aramadan önce işlemci eğrisini stoka sıfırlayın. Mevcut ofsetlerin üzerine yazılmamalıdır.</translation>
         </message>
         <message>
             <source>Cannot verify stock state</source>
@@ -708,14 +688,6 @@ CPPC: daha düşük sıralı her çekirdekten daha derinde; en iyi çekirdek iç
         <message>
             <source>Core slots cannot be matched</source>
             <translation>Çekirdek yuvaları eşleştirilemiyor</translation>
-        </message>
-        <message>
-            <source>CCD parked</source>
-            <translation>CCD park edilmiş</translation>
-        </message>
-        <message>
-            <source>A CCD is parked by Optimizations: its cores cannot be tested alone. Unpark it first.</source>
-            <translation>Bir CCD Optimizasyonlar tarafından park edilmiş: çekirdekleri tek başına test edilemez. Önce parktan çıkarın.</translation>
         </message>
         <message>
             <source>Topology</source>
@@ -946,8 +918,8 @@ Daha az negatif yapın ya da artık güvenmiyorsanız korumayı Crash korumalar�
             <translation>Kurtarma günlüğü kalıcı olarak kaydedilemedi. Test başlatılmadı.</translation>
         </message>
         <message>
-            <source>Scene or CPU curve changed while the benchmark was paused.</source>
-            <translation>Ölçüm duraklatılmışken sahne veya CPU eğrisi değişti.</translation>
+            <source>CPU curve changed while the benchmark was paused.</source>
+            <translation>Ölçüm duraklatılmışken CPU eğrisi değişti.</translation>
         </message>
         <message>
             <source>Resuming the benchmark.</source>
@@ -1038,8 +1010,8 @@ Daha az negatif yapın ya da artık güvenmiyorsanız korumayı Crash korumalar�
             <translation>Kesilen CO adayı kalıcı crash korumasına kaydedilemiyor. Bu onarılana kadar günlüğe devam etmek de onu atmak da güvenli değildir.</translation>
         </message>
         <message>
-            <source>The CPU topology changed since this search started (BIOS, SMT or a parked CCD): its cores and logical CPUs no longer match this machine.</source>
-            <translation>Bu arama başladığından beri CPU topolojisi değişti (BIOS, SMT ya da park edilmiş bir CCD): çekirdekleri ve mantıksal CPU'ları artık bu makineyle eşleşmiyor.</translation>
+            <source>The CPU topology changed since this search started (BIOS, SMT or an offline CCD): its cores and logical CPUs no longer match this machine.</source>
+            <translation>Bu arama başladığından beri CPU topolojisi değişti (BIOS, SMT ya da çevrimdışı bir CCD): çekirdekleri ve mantıksal CPU'ları artık bu makineyle eşleşmiyor.</translation>
         </message>
         <message>
             <source>Recovery cancelled; the journal is kept.</source>
@@ -1126,10 +1098,6 @@ Bu arama silinsin ve çökme dışlamaları korunsun mu? İptal, günlüğü sak
         <message>
             <source>Interrupted search discarded. Its values so far are in the table; Save result keeps them (not verified).</source>
             <translation>Yarıda kalan arama silindi. O ana kadarki değerleri tabloda; Sonucu kaydet ile saklanabilir (doğrulanmadı).</translation>
-        </message>
-        <message>
-            <source>End game sessions first.</source>
-            <translation>Önce oyun oturumlarını bitirin.</translation>
         </message>
         <message>
             <source>Recorded crash exclusions cannot be read. No CO value was written.</source>
@@ -1226,10 +1194,6 @@ Bu arama silinsin ve çökme dışlamaları korunsun mu? İptal, günlüğü sak
         <message>
             <source>Stock baseline incomplete</source>
             <translation>Stok temel ölçümü eksik</translation>
-        </message>
-        <message>
-            <source>Scenes are not available here; choose "keep the current settings".</source>
-            <translation>Sahneler burada kullanılamıyor; "mevcut ayarları koru" seçeneğini seçin.</translation>
         </message>
         <message>
             <source>Cancelled</source>
@@ -1472,8 +1436,8 @@ Bu arama silinsin ve çökme dışlamaları korunsun mu? İptal, günlüğü sak
             <translation>CO oturum geçmişi kaydedilemedi; mevcut arşiv korundu.</translation>
         </message>
         <message>
-            <source>Search load remaining: 0 s. Throughput comparison and scene restoration are separate.</source>
-            <translation>Kalan arama yükü: 0 sn. İş hacmi karşılaştırması ve sahne geri yükleme ayrı işlemlerdir.</translation>
+            <source>Search load remaining: 0 s. The throughput comparison is separate.</source>
+            <translation>Kalan arama yükü: 0 sn. İş hacmi karşılaştırması ayrı bir işlemdir.</translation>
         </message>
         <message>
             <source>Remaining time unknown: stock reset was not confirmed.</source>
@@ -1526,14 +1490,6 @@ Bu arama silinsin ve çökme dışlamaları korunsun mu? İptal, günlüğü sak
         <message>
             <source>SMU reset confirmed. The search did not finish; nothing was saved automatically. Save result keeps the values found so far, marked as not verified.</source>
             <translation>SMU sıfırlaması doğrulandı. Arama bitmedi; otomatik bir şey kaydedilmedi. Sonucu kaydet, o ana kadar bulunan değerleri "doğrulanmadı" olarak saklar.</translation>
-        </message>
-        <message>
-            <source>No scene was active before the search: the CO search scene stays applied.</source>
-            <translation>Aramadan önce etkin bir sahne yoktu: CO arama sahnesi uygulanmış kalır.</translation>
-        </message>
-        <message>
-            <source>Previous scene restoration could not be started.</source>
-            <translation>Önceki sahnenin geri yüklenmesi başlatılamadı.</translation>
         </message>
     </context>
     <context>
@@ -2456,18 +2412,6 @@ ofsetleri sabit yükü geçse bile çoğu zaman burada çöker.</translation>
     <context>
         <name>QObject</name>
         <message>
-            <source>limit %1 °C</source>
-            <translation>sınır %1 °C</translation>
-        </message>
-        <message>
-            <source>peak %1 °C</source>
-            <translation>en yüksek %1 °C</translation>
-        </message>
-        <message>
-            <source>Temperature over the last 10 minutes</source>
-            <translation>Son 10 dakikanın sıcaklığı</translation>
-        </message>
-        <message>
             <source>Confirm aggressive Curve Optimizer offsets</source>
             <translation>Agresif Curve Optimizer ofsetlerini onayla</translation>
         </message>
@@ -3008,10 +2952,6 @@ okuduğu yazmaçların aynısı, standart msr sürücüsüyle: oturum başına b
             <translation>SMU komutu göndermeden çekirdek başına ayarları denetleyin.</translation>
         </message>
         <message>
-            <source>CCD %1 / SMU slot %2</source>
-            <translation>CCD %1 / SMU yuvası %2</translation>
-        </message>
-        <message>
             <source>Output / Log</source>
             <translation>Çıktı / Günlük</translation>
         </message>
@@ -3077,10 +3017,10 @@ okuduğu yazmaçların aynısı, standart msr sürücüsüyle: oturum başına b
         </message>
         <message>
             <source>Firmware preferred-core rank of each core (CPPC highest_perf).
-On X3D chips the 3D V-Cache mode (Optimizations) changes these ranks; the column always shows
+On X3D chips the 3D V-Cache mode changes these ranks; the column always shows
 the frequency-mode ranking (recorded in frequency mode, reused in cache mode).</source>
             <translation>Donanım yazılımının tercih ettiği çekirdek sıralaması (CPPC highest_perf).
-X3D yongalarında 3D V-Cache modu (Optimizasyonlar) bu sıralamayı değiştirir. Sütunda her zaman frekans modunda kaydedilen sıralama gösterilir. Önbellek modunda da aynı sıralama kullanılır.</translation>
+X3D yongalarında 3D V-Cache modu bu sıralamayı değiştirir. Sütunda her zaman frekans modunda kaydedilen sıralama gösterilir. Önbellek modunda da aynı sıralama kullanılır.</translation>
         </message>
         <message>
             <source>Effective clock (APERF/MPERF, /proc/cpuinfo), highest thread of the core.</source>
@@ -3155,10 +3095,6 @@ Tick it if your CPU has no physical core here (e.g. a 6-core CCD uses only 6 of 
             <translation>Bu işlemcide çekirdek başına ofset desteklenmiyor; tablo yalnızca izleme içindir.</translation>
         </message>
         <message>
-            <source>Bring the parked CCD online first.</source>
-            <translation>Önce park edilmiş CCD'yi çevrimiçi yapın.</translation>
-        </message>
-        <message>
             <source>Applying sets the other CCDs to 0.</source>
             <translation>Uygulanınca diğer CCD'ler 0 olur.</translation>
         </message>
@@ -3209,10 +3145,6 @@ Tick it if your CPU has no physical core here (e.g. a 6-core CCD uses only 6 of 
         <message>
             <source>No per-core values have been entered.</source>
             <translation>Çekirdek başına değer girilmedi.</translation>
-        </message>
-        <message>
-            <source>Skipping %1 slot(s) on the parked CCD (kept in the profile).</source>
-            <translation>Park edilmiş CCD'deki %1 yuva atlanıyor (profilde tutuluyor).</translation>
         </message>
         <message>
             <source>%1 disabled slot(s) not sent; their offsets return to 0.</source>
@@ -3545,14 +3477,6 @@ Tick it if your CPU has no physical core here (e.g. a 6-core CCD uses only 6 of 
             <translation>Etkin Curve Optimizer ofsetleri işlemciden okundu.</translation>
         </message>
         <message>
-            <source>CCD%1 is parked (offline) by Optimizations. Its offsets are kept in the profile. Per-core offsets cannot be applied until it is back online.</source>
-            <translation>CCD%1 Optimizasyonlar tarafından park edildi (çevrimdışı). Ofsetleri profilde saklanır. Yeniden çevrimiçi olana kadar çekirdek başına ofsetler uygulanamaz.</translation>
-        </message>
-        <message>
-            <source>parked</source>
-            <translation>park edildi</translation>
-        </message>
-        <message>
             <source>%1: a core is missing or offline, so SMU slots cannot be matched to CPUs. CPPC, MHz, V and W are not shown for its slots.</source>
             <translation>%1: bir çekirdek eksik veya çevrimdışı olduğundan SMU yuvaları CPU'larla eşleştirilemiyor. Yuvalarında CPPC, MHz, V ve W gösterilmiyor.</translation>
         </message>
@@ -3581,16 +3505,16 @@ Frekans kipindeki haliyle gösteriliyor (%1). Önbellek kipindeki canlı değer:
         <message>
             <source>
 = cache mode gives these cores the same rank, so their order is not known yet.
-One visit to frequency mode (Optimizations) records it.</source>
+One visit to frequency mode records it.</source>
             <translation>
 = önbellek kipi bu çekirdeklere aynı sırayı verir, bu yüzden sıralamaları henüz bilinmiyor.
-Frekans kipine bir kez geçmek (Optimizasyonlar) sıralamayı kaydeder.</translation>
+Frekans kipine bir kez geçmek sıralamayı kaydeder.</translation>
         </message>
         <message>
             <source>
-↑ = live cache-mode value (the other CCD is not readable, e.g. parked).</source>
+↑ = live cache-mode value (the other CCD is not readable, e.g. offline).</source>
             <translation>
-↑ = önbellek kipindeki canlı değer (diğer CCD okunamıyor, örn. park edilmiş).</translation>
+↑ = önbellek kipindeki canlı değer (diğer CCD okunamıyor, örn. çevrimdışı).</translation>
         </message>
         <message>
             <source>
@@ -3904,10 +3828,6 @@ Tüm çekirdekler aynı sırayı bildiriyor.</translation>
             <translation>Ham hex</translation>
         </message>
         <message>
-            <source>Live SMU telemetry is disabled in this session.</source>
-            <translation>Bu oturumda canlı SMU telemetrisi devre dışı.</translation>
-        </message>
-        <message>
             <source>pkexec or ryzen-curve-optimizer-helper is unavailable.</source>
             <translation>pkexec veya ryzen-curve-optimizer-helper kullanılamıyor.</translation>
         </message>
@@ -4011,12 +3931,6 @@ Tüm çekirdekler aynı sırayı bildiriyor.</translation>
             <translation>Deneme olarak uygula</translation>
         </message>
         <message>
-            <source>After every successful apply, revert to stock in %1 s unless you press Keep.
-For testing a new curve: if the screen glitches or a game hangs, just wait.</source>
-            <translation>Koru’ya basmazsanız her başarılı uygulamadan %1 sn sonra varsayılan ayarlara dönülür.
-Yeni bir eğriyi denerken ekran bozulursa veya oyun donarsa sürenin dolmasını bekleyin.</translation>
-        </message>
-        <message>
             <source>The helper restores the previous curve when the trial expires unless you press Keep.</source>
             <translation>Koru düğmesine basmazsanız deneme süresi dolduğunda yardımcı program önceki eğriyi geri yükler.</translation>
         </message>
@@ -4027,10 +3941,6 @@ Yeni bir eğriyi denerken ekran bozulursa veya oyun donarsa sürenin dolmasını
         <message>
             <source>Revert now</source>
             <translation>Şimdi geri al</translation>
-        </message>
-        <message>
-            <source>Testing — back to stock in %1 s unless you keep it.</source>
-            <translation>Test ediliyor — korumazsanız %1 sn içinde stok değerlere dönüş istenecek.</translation>
         </message>
         <message>
             <source>Trial active. The helper will restore the previous curve at expiry.</source>
@@ -4051,14 +3961,6 @@ Yeni bir eğriyi denerken ekran bozulursa veya oyun donarsa sürenin dolmasını
         <message>
             <source>Revert requested; see the curve panel for the result.</source>
             <translation>Geri dönüş istendi; sonuç için eğri paneline bakın.</translation>
-        </message>
-        <message>
-            <source>Kept.</source>
-            <translation>Korundu.</translation>
-        </message>
-        <message>
-            <source>Revert unavailable: no reset callback.</source>
-            <translation>Geri dönüş kullanılamıyor: sıfırlama işlevi yok.</translation>
         </message>
     </context>
     <context>
@@ -4144,10 +4046,6 @@ Yeni bir eğriyi denerken ekran bozulursa veya oyun donarsa sürenin dolmasını
         <message>
             <source>CCD%1 core %2: %3</source>
             <translation>CCD%1 çekirdek %2: %3</translation>
-        </message>
-        <message>
-            <source>V/F curve: %1 points (%2 to %3), offsets %4 to %5 MHz</source>
-            <translation>V/F eğrisi: %1 nokta (%2 - %3), ofsetler %4 - %5 MHz</translation>
         </message>
     </context>
     <context>

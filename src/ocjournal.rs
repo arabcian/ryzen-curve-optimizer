@@ -1,11 +1,9 @@
-//! Curve journal: which CPU / GPU voltage-frequency curve was in effect from when, per boot.
+//! Curve journal: which Curve Optimizer curve was in effect from when, per boot.
 //!
-//! The GUI's Curve stability page (Health) lays NVIDIA Xid and machine-check events from the saved
-//! kernel-error log over these intervals, so an unstable curve shows up as "N errors in H hours with
-//! profile X" instead of a guess. Root helpers append one line per successful curve write:
+//! Root helpers append one line per successful curve write:
 //!
 //!   /var/lib/ryzen-curve-optimizer/oc-journal.jsonl   (root-owned, world-readable, JSON lines)
-//!   {"t": epoch s, "boot": boot_id, "kind": "gpu_curve" | "cpu_co" | "cpu_uv", "state": "reset" | "profile:NAME" | …,
+//!   {"t": epoch s, "boot": boot_id, "kind": "cpu_co", "state": "reset" | "profile:NAME" | …,
 //!    "values"?: what was written (Curve Optimizer: {"ccd.ccx.core": offset} or {"all": offset}), "fp"?: 8 hex digits}
 //!
 //! "values" and "fp" (a fingerprint of the values) tell two curves with the same name apart: a profile

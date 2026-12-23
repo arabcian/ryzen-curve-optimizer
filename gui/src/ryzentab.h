@@ -29,12 +29,9 @@ struct PhysCore { QList<int> cpus; std::optional<int> highestPerf; std::optional
 struct Layout {
     int ccdCount = 0;
     QMap<int, QList<PhysCore>> cores;  // per CCD, ascending logical-CPU order
-    QSet<int> parked;                  // CCDs parked by Optimizations (from tune-helper's park record)
     QMap<int, int> l3Kib;              // per CCD: L3 size (KiB) - hardware identity, e.g. the V-Cache die
-    QList<int> offline;                // present CPUs that are offline and not part of a parked CCD
+    QList<int> offline;                // present CPUs that are offline
 };
-/// CPUs of the CCD parked by Optimizations, if the park is still in effect.
-QList<int> parkedCpus();
 Layout detect();
 /// Empty when each core's list position is its SMU slot (CO Search relies on it); else why it is not.
 QString slotMappingProblem(const Layout &layout);
@@ -65,7 +62,6 @@ public:
     bool operationActive() const { return busy_; }
     bool trialActive() const;
     void updateVerified();
-    void refreshAdvanced();
 
     QStringList savedProfileNames() const;
     /// Load + apply in one step (tray). All-core then per-core, chained.
@@ -97,7 +93,7 @@ private:
         QLabel *cppc;
         QLabel *mhz, *volt, *watt;  // live monitor
     };
-    void updateParked();
+    void refreshLayout();
     void refreshCppc();
     QString ccdName(int ccd) const;
     enum class Parse { Disabled, Empty, Ok, Invalid, Range };
@@ -138,7 +134,6 @@ private:
     QMap<int, QWidget *> ccdColumns_;
     QBoxLayout *coreCards_ = nullptr;
     bool coresBuilt_ = false;
-    QList<QWidget *> slotAnchors_;  // search targets of the slots until the cards exist
     std::function<void(bool unlocked)> refreshLock_;
     QMap<int, QLineEdit *> fillEntries_;
     QList<QPushButton *> applyButtons_;
@@ -154,7 +149,6 @@ private:
     QString liveReadToken_;       // co-state.json identity at the last successful live read
     qint64 liveReadSuspend_ = -1;  // suspend offset at that read
     QMap<int, QLabel *> ccdTitles_;
-    QSet<int> parkedNow_;
     QString x3dMode_;
     QString cppcPrevMode_;                                      // mode at the previous refresh
     QMap<int, QList<std::optional<int>>> cppcPrevLive_;         // per CCD: live ranks at the previous refresh

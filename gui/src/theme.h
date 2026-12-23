@@ -34,15 +34,6 @@ inline constexpr int GAP_XS = 4, GAP_S = 8, GAP_M = 12, GAP_L = 16, GAP_XL = 24;
 inline constexpr int CONTROL_H = 24;
 /// Type scale (points at the default 9 pt; the typography preference scales all four).
 inline constexpr int TITLE_PT = 13, SECTION_PT = 10, BODY_PT = FONT_PT, SMALL_PT = 8;
-/// Brand mark at the start of the header bezel (MainWindow): icon size, its x and
-/// the gap to the "Ryzen Curve Optimizer" wordmark. The page rail starts at brandInset().
-inline constexpr int BRAND_X = 16, BRAND_ICON = 22, BRAND_GAP = 9;
-int brandInset();
-
-/// Per-profile colour, after the Legion power-button LED: Quiet/Power Saver
-/// blue, Balanced white, Performance red, Custom purple (Extreme: magenta).
-QString profileAccent(const QString &profile);
-
 /// Premade palettes: (id, display name), in menu order.
 QList<QPair<QString, QString>> themes();
 QString currentTheme();
@@ -51,10 +42,6 @@ QIcon themePreviewIcon(const QString &id);
 /// Density is a startup presentation preference; no hardware state changes.
 bool compactDensity();
 bool saveCompactDensity(bool compact);
-/// Navigation icons: per-page colours, or one neutral stroke (default).
-/// Saving refreshes bound icons in place; no hardware state changes.
-bool colorNavIcons();
-bool saveColorNavIcons(bool on);
 /// Accent colour used instead of the palette's own, with every palette ("#rrggbb"; empty: the palette's own).
 /// Saved and applied in place; adjusted per palette until it is readable there.
 QString accentPreference();
