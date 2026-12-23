@@ -184,8 +184,6 @@ bool g_sheetCurrent = false;
 // Stable addresses for every semantic token, including repeated custom colors.
 // Token contents may change only on the GUI thread.
 std::array<std::array<char, 8>, 19> activeStorage{};
-quint64 g_revision = 0;
-qint64 g_lastLiveRefreshNanos = 0;
 bool g_refreshing = false;
 bool g_restart = false;
 QString g_accent;  // "#rrggbb" laid over the palette's own accent; empty: none
@@ -215,9 +213,6 @@ QList<QPair<QString, QString>> themes() {
     if (validCustomPalette(settings().value(QStringLiteral("customTheme/colors")).toStringList()))
         out.append({QStringLiteral("custom"), QCoreApplication::translate("theme", "Custom palette")});
     return out;
-}
-QStringList paletteTokenNames() {
-    return {"BG0", "BG1", "BG2", "BG3", "BG4", "WELL", "BORDER", "BORDER_SOFT", "FG", "FG_DIM", "MUTED", "ACCENT", "ACCENT_SOFT", "OK", "WARN", "DANGER", "DANGER_SOFT", "INFO", "PURPLE"};
 }
 static QStringList lookupPalette(const QString &id) {
     if (id == PLASMA_ID) return plasmaSession() ? plasmaPalette() : QStringList{};
@@ -268,12 +263,6 @@ std::optional<QStringList> repairPaletteContrast(const QStringList &colors) {
         if (!check.exempt && check.ratio < check.target) return std::nullopt;
     return result;
 }
-bool saveCustomPalette(const QStringList &colors) {
-    if (!validCustomPalette(colors)) return false;
-    auto s = settings();
-    s.setValue(QStringLiteral("customTheme/colors"), colors);
-    s.sync(); return s.status() == QSettings::NoError;
-}
 QString currentTheme() { return g_current; }
 
 QIcon themePreviewIcon(const QString &id) {
@@ -298,12 +287,6 @@ QIcon themePreviewIcon(const QString &id) {
     return QIcon(preview);
 }
 
-bool compactDensity() { return g_compact; }
-bool saveCompactDensity(bool compact) {
-    auto s = settings(); s.setValue(QStringLiteral("ui/compact_density"), compact);
-    s.sync(); return s.status() == QSettings::NoError;
-}
-
 static bool validFontName(const QString &s) {
     return s.size() <= 160 && !s.contains(QLatin1Char('"')) && !s.contains(QLatin1Char('\\')) &&
            !s.contains(QLatin1Char(';')) && !s.contains(QLatin1Char('{')) && !s.contains(QLatin1Char('}')) &&
@@ -315,14 +298,6 @@ Typography typographyPreference() {
     bool ok = false; const int points = v[2].toInt(&ok);
     return ok && points >= 8 && points <= 14 ? Typography{v[0], v[1], points} : Typography{};
 }
-bool saveTypography(const Typography &v) {
-    if (!validFontName(v.family) || !validFontName(v.numericFamily) || v.points < 8 || v.points > 14) return false;
-    auto s = settings(); s.setValue(QStringLiteral("ui/typography/v1"), QStringList{v.family,v.numericFamily,QString::number(v.points)});
-    s.sync(); return s.status() == QSettings::NoError;
-}
-
-QString accentPreference() { return g_accent; }
-
 static QString mix(const QColor &x, const QColor &y, double t);
 /// `colors` with the preferred accent in place of its own. The accent is darkened or lightened until it is
 /// readable on this palette's surfaces; one that cannot be leaves the palette as it is.
@@ -337,8 +312,6 @@ static QStringList withAccent(const QStringList &colors) {
     out[12] = readable->at(12);
     return out;
 }
-
-static bool knownPalette(const QString &id) { return !lookupPalette(id).isEmpty(); }
 
 static bool setTokens(const QString &id, const QStringList &colors) {
     // Validate the entire palette before modifying any stable token storage.
@@ -372,22 +345,12 @@ void load() {
 }
 
 ThemeEvents &events() { static ThemeEvents bus; return bus; }
-quint64 revision() { return g_revision; }
-qint64 lastLiveRefreshNanos() { return g_lastLiveRefreshNanos; }
 void bindPresentation(QObject *owner, std::function<void()> refresh) {
     if (!owner || !refresh) return;
     // Connect before the initial refresh, with receiver lifetime and no retained widget list.
     QObject::connect(&events(), &ThemeEvents::themeChanged, owner,
-                     [refresh](quint64) { refresh(); });
+                     [refresh] { refresh(); });
     refresh();
-}
-
-bool saveTheme(const QString &id) {
-    if (!knownPalette(id)) return false;
-    QSettings s = settings();
-    s.setValue(QStringLiteral("theme"), id);
-    s.sync();
-    return s.status() == QSettings::NoError;
 }
 
 void setRestartGuard(std::function<bool()> guard) { g_restartGuard = std::move(guard); }
@@ -415,21 +378,18 @@ QColor contrastingTextColor(const QColor &background) {
 QList<ContrastCheck> contrastChecks(const QStringList &colors) {
     if (!validCustomPalette(colors)) return {};
     QList<ContrastCheck> checks;
-    const auto names = paletteTokenNames();
-    auto add = [&](const QString &role, int fg, int bg, double target, bool exempt = false) {
-        checks << ContrastCheck{role, names.at(fg), names.at(bg), contrastRatio(QColor(colors.at(fg)), QColor(colors.at(bg))), target, exempt};
+    auto add = [&](int fg, int bg, double target, bool exempt = false) {
+        checks << ContrastCheck{contrastRatio(QColor(colors.at(fg)), QColor(colors.at(bg))), target, exempt};
     };
     for (int bg = 0; bg <= 5; ++bg) {
-        add(QString::fromLatin1(QT_TRANSLATE_NOOP("theme", "Text")), 8, bg, 4.5);
-        add(QString::fromLatin1(QT_TRANSLATE_NOOP("theme", "Secondary text")), 9, bg, 4.5);
-        add(QString::fromLatin1(QT_TRANSLATE_NOOP("theme", "Muted text")), 10, bg, 4.5);
-        for (int fg : {11, 13, 14, 15, 17, 18}) add(QString::fromLatin1(QT_TRANSLATE_NOOP("theme", "Status text")), fg, bg, 4.5);
-        add(QString::fromLatin1(QT_TRANSLATE_NOOP("theme", "Focus / indicator")), 11, bg, 3.0);
+        for (int fg : {8, 9, 10}) add(fg, bg, 4.5);  // text, secondary, muted
+        for (int fg : {11, 13, 14, 15, 17, 18}) add(fg, bg, 4.5);  // status text
+        add(11, bg, 3.0);  // focus / indicator
     }
-    add(QString::fromLatin1(QT_TRANSLATE_NOOP("theme", "Input placeholder")), 10, 5, 4.5);
-    add(QString::fromLatin1(QT_TRANSLATE_NOOP("theme", "Disabled text (exempt)")), 10, 1, 4.5, true);
-    checks << ContrastCheck{QString::fromLatin1(QT_TRANSLATE_NOOP("theme", "Selection text")), QStringLiteral("ON_ACCENT"), QStringLiteral("ACCENT"), contrastRatio(contrastingTextColor(QColor(colors.at(11))), QColor(colors.at(11))), 4.5, false};
-    for (int fg : {11, 12, 13, 14, 15, 17, 18}) add(QString::fromLatin1(QT_TRANSLATE_NOOP("theme", "Chart mark")), fg, 2, 3.0);
+    add(10, 5, 4.5);  // input placeholder
+    add(10, 1, 4.5, true);  // disabled text
+    checks << ContrastCheck{contrastRatio(contrastingTextColor(QColor(colors.at(11))), QColor(colors.at(11))), 4.5, false};  // selection text
+    for (int fg : {11, 12, 13, 14, 15, 17, 18}) add(fg, 2, 3.0);  // chart marks
     return checks;
 }
 
@@ -569,7 +529,7 @@ QStringList plasmaPalette(QStringList *sources) {
 
 // Selectors (objectName / dynamic properties) are the contract with the tabs:
 // btnAccent, btnDanger, btnMini, terminal, box_<colour>, role=muted/title/value,
-// tone=muted/dim/warn/danger. Only the look behind them changes here.
+// tone=muted/dim/warn. Only the look behind them changes here.
 //
 // Grammar: cards are machined plates (hairline edge, lighter top edge); controls sit
 // one step above the card, text you type into sits in a well below it.
@@ -600,10 +560,9 @@ QGroupBox { background: @PANEL_FACE;
 QGroupBox::title { subcontrol-origin: border; subcontrol-position: top left; left: 12px; top: 8px;
   padding: 0 0 0 8px; color: @ACCENT; background: transparent; font-size: @FONTpt; font-weight: 700;
   border-left: 3px solid @ACCENT; }
-QGroupBox#box_blue::title { color: @INFO; border-left-color: @INFO; } QGroupBox#box_purple::title { color: @PURPLE; border-left-color: @PURPLE; }
+QGroupBox#box_blue::title { color: @INFO; border-left-color: @INFO; }
 QGroupBox#box_yellow::title { color: @WARN; border-left-color: @WARN; } QGroupBox#box_green::title { color: @OK; border-left-color: @OK; }
 QGroupBox#box_grey::title { color: @FG_DIM; border-left-color: @MUTED; }
-QGroupBox#box_red::title { color: @DANGER; border-left-color: @DANGER; }
 /* A section inside a section is not another card: a divider and a heading. */
 QGroupBox QGroupBox { background: transparent; border: none; border-top: 1px solid @BORDER_SOFT;
   border-radius: 0; padding: 24px 0 0 0; }
@@ -621,8 +580,7 @@ QLabel[role="telemetryValue"] { color: @FG; font-size: 11pt; font-weight: 700; }
 *[tone="muted"] { color: @MUTED; }
 *[tone="dim"] { color: @FG_DIM; }
 *[tone="warn"] { color: @WARN; }
-*[tone="danger"] { color: @DANGER; }
-QFrame[frameShape="4"], QFrame[frameShape="5"] { color: @BORDER_SOFT; }
+QFrame[frameShape="4"] { color: @BORDER_SOFT; }
 
 /* ── buttons: raised one step above the card (lit top edge); amber = primary ── */
 QPushButton { background: @BUTTON_FACE; color: @FG;
@@ -652,12 +610,12 @@ QToolButton#lockButton:hover, QToolButton#lockButton:focus { border-color: @ACCE
 QToolButton#lockButton::menu-button { width: 17px; border-left: 1px solid @BORDER; }
 
 /* ── inputs: recessed wells (shadowed top edge); the frame lights up only on focus ── */
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { background: @WELL_FACE; color: @FG; border: 1px solid @BORDER_SOFT;
+QLineEdit, QSpinBox, QComboBox { background: @WELL_FACE; color: @FG; border: 1px solid @BORDER_SOFT;
   border-top-color: @RAIL_SHADE; border-bottom-color: @BORDER;
   border-radius: 9px; padding: 3px 7px; min-height: 16px; selection-background-color: @ACCENT_SOFT; selection-color: @FG; }
-QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QComboBox:hover { border-color: @BORDER; border-bottom-color: @EDGE; }
-QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QComboBox:on { border-color: @ACCENT_SOFT; border-bottom-color: @ACCENT; }
-QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
+QLineEdit:hover, QSpinBox:hover, QComboBox:hover { border-color: @BORDER; border-bottom-color: @EDGE; }
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QComboBox:on { border-color: @ACCENT_SOFT; border-bottom-color: @ACCENT; }
+QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {
   background: @BUTTON_DISABLED; color: @MUTED; border-color: @BORDER_SOFT; }
 QLineEdit:read-only { background: @BG1; }
 QPlainTextEdit, QTextEdit { background: @WELL; color: @FG; border: 1px solid @BORDER_SOFT; border-top-color: @RAIL_SHADE; border-radius: 10px;
@@ -670,19 +628,16 @@ QComboBox QAbstractItemView { background: @BG2; color: @FG; border: 1px solid @B
   selection-background-color: @ACCENT_TINT; selection-color: @FG; outline: none; }
 QComboBox QAbstractItemView::item { min-height: 24px; padding: 0 8px; border-radius: 6px; }
 QComboBox QAbstractItemView::item:disabled { color: @MUTED; }
-QSpinBox, QDoubleSpinBox { padding-right: 18px; }
-QSpinBox::up-button, QDoubleSpinBox::up-button { subcontrol-origin: border; subcontrol-position: top right;
+QSpinBox { padding-right: 18px; }
+QSpinBox::up-button { subcontrol-origin: border; subcontrol-position: top right;
   width: 17px; border: none; border-top-right-radius: 7px; background: transparent; }
-QSpinBox::down-button, QDoubleSpinBox::down-button { subcontrol-origin: border; subcontrol-position: bottom right;
+QSpinBox::down-button { subcontrol-origin: border; subcontrol-position: bottom right;
   width: 17px; border: none; border-bottom-right-radius: 7px; background: transparent; }
-QSpinBox::up-button:hover, QSpinBox::down-button:hover,
-QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover { background: @BG3; }
-QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { image: url(:/theme/chev-up.png); width: 8px; height: 8px; }
-QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image: url(:/theme/chev-down.png); width: 8px; height: 8px; }
-QSpinBox::up-arrow:disabled, QSpinBox::up-arrow:off,
-QDoubleSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:off { image: url(:/theme/chev-up-off.png); }
-QSpinBox::down-arrow:disabled, QSpinBox::down-arrow:off,
-QDoubleSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:off { image: url(:/theme/chev-down-off.png); }
+QSpinBox::up-button:hover, QSpinBox::down-button:hover { background: @BG3; }
+QSpinBox::up-arrow { image: url(:/theme/chev-up.png); width: 8px; height: 8px; }
+QSpinBox::down-arrow { image: url(:/theme/chev-down.png); width: 8px; height: 8px; }
+QSpinBox::up-arrow:disabled, QSpinBox::up-arrow:off { image: url(:/theme/chev-up-off.png); }
+QSpinBox::down-arrow:disabled, QSpinBox::down-arrow:off { image: url(:/theme/chev-down-off.png); }
 QPlainTextEdit#terminal { background: @WELL; color: @FG_DIM; border: 1px solid @BORDER_SOFT; border-top-color: @RAIL_SHADE; border-radius: 10px; font-family: monospace; }
 
 /* ── lists and tables ── */
@@ -718,15 +673,6 @@ QRadioButton::indicator:checked:disabled { border-color: @BG4;
   background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5, stop:0 @BG4, stop:0.42 @BG4, stop:0.52 @BG1, stop:1 @BG1); }
 QCheckBox:disabled, QRadioButton:disabled { color: @MUTED; }
 
-/* ── sliders: a recessed rail, amber fill, a knob with a halo ── */
-QSlider { background: transparent; }
-QSlider::groove:horizontal { height: 5px; background: @WELL; border: 1px solid @BORDER_SOFT; border-top-color: @RAIL_SHADE; border-radius: 3px; margin: 0; }
-QSlider::sub-page:horizontal { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 @ACCENT_SOFT, stop:1 @ACCENT_HI); border-radius: 3px; }
-QSlider::handle:horizontal { background: @ACCENT_HI; border: 3px solid @ACCENT_HALO; width: 8px; height: 8px; margin: -6px 0; border-radius: 7px; }
-QSlider::handle:horizontal:hover { background: @FG; border-color: @ACCENT_LINE; }
-QSlider::handle:horizontal:disabled { background: @MUTED; border-color: transparent; }
-QSlider::sub-page:horizontal:disabled { background: @BG4; }
-
 /* ── scrolling ── */
 QScrollArea { border: none; background: transparent; }
 QScrollArea > QWidget > QWidget { background: transparent; }
@@ -740,7 +686,6 @@ QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 
 QProgressBar { background: @WELL; border: 1px solid @BORDER_SOFT; border-top-color: @RAIL_SHADE; border-radius: 6px; text-align: center; color: @FG; font-size: 8pt; font-weight: 600; min-height: 14px; }
 QProgressBar::chunk { border-radius: 5px; background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 @ACCENT_SOFT, stop:1 @ACCENT_HI); }
-QStatusBar { background: @BEZEL_BOT; color: @MUTED; font-size: 8pt; border-top: 1px solid @BORDER; } QStatusBar::item { border: none; }
 QDialog, QMessageBox { background: @BG0; }
 
 /* ── menus (tray) ── */
@@ -752,7 +697,6 @@ QMenu::item:disabled { color: @MUTED; }
 QMenu::separator { height: 1px; background: @BORDER_SOFT; margin: 5px 8px; }
 QMenu::indicator { width: 12px; height: 12px; left: 6px; }
 QMenu::indicator:checked { image: url(:/theme/check.png); background: @ACCENT; border-radius: 3px; }
-QMenuBar { background: @BG0; } QMenuBar::item:selected { background: @BG3; }
 )QSS");
     // Studio keeps its own layout and radii, with the same palette-derived surfaces.
     s += QStringLiteral(R"QSS(
@@ -793,9 +737,8 @@ QGroupBox::title { subcontrol-origin: border; subcontrol-position: top left;
     border: 0; border-left: 2px solid transparent; padding: 0 0 0 6px; background: transparent; }
 /* Room for the picture glyphs::CardGlyph paints before the title. */
 QGroupBox[titleGlyph="true"]::title { padding-left: 24px; }
-QGroupBox#box_red::title { color: @DANGER; border-left-color: @DANGER; }
 QGroupBox#box_yellow::title { color: @WARN; border-left-color: @WARN; }
-QGroupBox#box_green::title, QGroupBox#box_blue::title, QGroupBox#box_purple::title,
+QGroupBox#box_green::title, QGroupBox#box_blue::title,
 QGroupBox#box_grey::title { color: @HEAD; border-left-color: transparent; }
 /* A section inside a section is not another card: a divider and a small heading. */
 QGroupBox QGroupBox { background: transparent; border: 0; border-top: 1px solid @BORDER_SOFT;
@@ -839,16 +782,16 @@ QPushButton#btnAccent:disabled, QPushButton#btnDanger:disabled {
     background: transparent; color: @MUTED; border-color: @BORDER_SOFT; }
 QPushButton#btnMini { font-size: 8pt; padding: 1px 8px; min-height: 16px; }
 QToolButton:hover { background: @HILITE; border-color: @BORDER_SOFT; }
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+QLineEdit, QComboBox, QSpinBox {
     background: @WELL_FACE; border: 1px solid @BORDER; border-top-color: @BUMP_DROP; border-radius: 8px;
     padding: 3px @GAP_Spx; min-height: @CTRL_MINpx; }
 QComboBox { padding-right: 22px; }
-QSpinBox, QDoubleSpinBox { padding-right: 18px; }
-QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
+QSpinBox { padding-right: 18px; }
+QLineEdit:hover, QComboBox:hover, QSpinBox:hover {
     border-color: @EDGE; }
-QLineEdit:focus, QComboBox:focus, QComboBox:on, QSpinBox:focus, QDoubleSpinBox:focus {
+QLineEdit:focus, QComboBox:focus, QComboBox:on, QSpinBox:focus {
     border-color: @ACCENT; background: @FOCUS_WELL; }
-QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
     background: transparent; border-color: @BORDER_SOFT; }
 QLineEdit:read-only { background: @BG1; }
 QCheckBox::indicator, QRadioButton::indicator { border: 1px solid @BORDER; }
@@ -858,14 +801,6 @@ QRadioButton::indicator:checked { border-color: @ACCENT;
     background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5, stop:0 @ACCENT, stop:0.45 @ACCENT, stop:0.5 @WELL, stop:1 @WELL); }
 QCheckBox::indicator:disabled, QRadioButton::indicator:disabled { border-color: @BORDER_SOFT; }
 QCheckBox::indicator:checked:disabled { background: @BG4; border-color: @BG4; }
-/* Sliders: a plain rail, a flat accent fill, a knob with a neutral ring. */
-/* Groove height + two margins = the knob's outer size, so the knob is a circle. */
-QSlider::groove:horizontal { background: @BG4; border: 0; height: 6px; border-radius: 3px; }
-QSlider::sub-page:horizontal { background: @ACCENT; border-radius: 3px; }
-QSlider::handle:horizontal { background: @FG; border: 3px solid @ACCENT; width: 10px; height: 10px;
-    margin: -5px 0; border-radius: 8px; }
-QSlider::handle:horizontal:hover { background: @ACCENT_HI; border-color: @ACCENT_HI; }
-QSlider::handle:horizontal:disabled { background: @BG2; border-color: @MUTED; }
 QProgressBar { background: @WELL; border: 1px solid @BORDER; }
 QProgressBar::chunk { background: @ACCENT; }
 QPlainTextEdit, QTextEdit, QListView, QTreeView, QTableView {
@@ -944,16 +879,15 @@ QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { backgro
         {"@BORDER_SOFT", BORDER_SOFT}, {"@ACCENT_SOFT", ACCENT_SOFT}, {"@DANGER_SOFT", DANGER_SOFT},
         {"@DANGER_TINT", rgba(DANGER, 0.14)}, {"@DANGER_WASH", rgba(DANGER, 0.05)},
         {"@ACCENT_LINE", rgba(ACCENT, 0.32)}, {"@FOCUS_WELL", mix(WELL, ACCENT, 0.05)}, {"@ACCENT_TINT", rgba(ACCENT, 0.16)}, {"@ACCENT_DEEP", accent.darker(135).name()},
-        {"@HILITE", isLight ? QStringLiteral("rgba(0, 0, 0, 0.04)") : QStringLiteral("rgba(255, 255, 255, 0.05)" )}, {"@ACCENT_HALO", rgba(ACCENT, 0.28)},
+        {"@HILITE", isLight ? QStringLiteral("rgba(0, 0, 0, 0.04)") : QStringLiteral("rgba(255, 255, 255, 0.05)" )},
         {"@ACCENT_TOP", accent.lighter(125).name()}, {"@ACCENT_HI", isLight ? accent.darker(115).name() : accent.lighter(112).name()}, {"@ON_ACCENT", onAccent},
-        // Derived surfaces (each palette's own hue): the status bar below the window colour,
-        // the well shadow below that; edges are the border lifted towards the text colour.
-        {"@BEZEL_BOT", mix(BG0, WELL, 0.55)},
+        // Derived surfaces (each palette's own hue): the well shadow below the window colour;
+        // edges are the border lifted towards the text colour.
         {"@RAIL_SHADE", isLight ? mix(WELL, BORDER, 0.6) : mix(WELL, "#000000", 0.35)},
         {"@ROW_ALT", mix(WELL, BG1, 0.6)},
         {"@EDGE", mix(BORDER, FG, 0.13)},
         {"@FG_DIM", FG_DIM}, {"@BORDER", BORDER}, {"@ACCENT", ACCENT}, {"@DANGER", DANGER},
-        {"@MUTED", MUTED}, {"@PURPLE", PURPLE}, {"@INFO", INFO}, {"@WARN", WARN}, {"@WELL", WELL}, {"@OK", OK},
+        {"@MUTED", MUTED}, {"@INFO", INFO}, {"@WARN", WARN}, {"@WELL", WELL}, {"@OK", OK},
         {"@BG0", BG0}, {"@BG1", BG1}, {"@BG2", BG2}, {"@BG3", BG3}, {"@BG4", BG4}, {"@FG", FG},
         {"@FONT", QString::number(FONT_PT)}, {"@RAD", QString::number(RADIUS)}};
     for (const auto &[k, v] : toks) s.replace(QString::fromLatin1(k), v);
@@ -968,7 +902,7 @@ QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { backgro
     if (textOnAccent() == QColor(Qt::white)) s.replace(QStringLiteral("check.png)"), QStringLiteral("check-light.png)"));
     if (g_compact) s += QStringLiteral(R"QSS(
 QPushButton { padding: 2px 6px; }
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { padding-top: 1px; padding-bottom: 1px; }
+QLineEdit, QSpinBox, QComboBox { padding-top: 1px; padding-bottom: 1px; }
 QTabBar::tab { padding-top: 3px; padding-bottom: 3px; }
 QTreeView::item, QTableView::item { padding: 1px 3px; }
 QHeaderView::section { padding: 3px 5px; }
@@ -1029,10 +963,7 @@ void applyBase(QApplication &app) {
 static bool applyPaletteSnapshot(QApplication &app, const QString &id, const QStringList &colors) {
     if (QThread::currentThread() != app.thread() || g_refreshing) return false;
     // Compare the actual values too: a custom edit or a Plasma update keeps its ID.
-    if (g_sheetCurrent && id == g_current && colors == g_activeColors) {
-        g_lastLiveRefreshNanos = 0;
-        return true;
-    }
+    if (g_sheetCurrent && id == g_current && colors == g_activeColors) return true;
     if (!setTokens(id, colors)) return false;
     const QScopedValueRollback<bool> refreshing(g_refreshing, true);
     QElapsedTimer timer;
@@ -1041,13 +972,11 @@ static bool applyPaletteSnapshot(QApplication &app, const QString &id, const QSt
     const auto paletteMs = timer.elapsed();
     applySheet(app);
     const auto sheetMs = timer.elapsed();
-    ++g_revision;
-    Q_EMIT events().themeChanged(g_revision);
+    Q_EMIT events().themeChanged();
     // Qt already schedules repaints on style changes. Custom painters without
     // their own binding only need a repaint of the visible window tree.
     for (QWidget *window : QApplication::topLevelWidgets())
         if (window->isVisible()) window->update();
-    g_lastLiveRefreshNanos = timer.nsecsElapsed();
     if (qEnvironmentVariableIsSet("RCO_THEME_TIMING"))
         qInfo("Theme refresh (ms): palette=%lld sheet=%lld bindings=%lld",
               paletteMs, sheetMs - paletteMs, timer.elapsed() - sheetMs);
@@ -1129,21 +1058,15 @@ void applySheet(QApplication &app) {
     }
 }
 
-bool applyLivePalette(QApplication &app, const QString &id) {
+bool applyLivePreference(QApplication &app, const QString &id) {
     if (QThread::currentThread() != app.thread() || g_refreshing) return false;
-    return applyPaletteSnapshot(app, id, lookupPalette(id));
-}
-
-static bool persistAndApply(QApplication &app, const QString &id, const QStringList &colors, bool replaceCustom) {
-    if (QThread::currentThread() != app.thread() || g_refreshing || !validCustomPalette(colors)) return false;
-    // Commit both custom colors and selection in the same atomic INI sync. Do not
-    // change the live palette if the preference cannot be persisted.
+    const QStringList colors = lookupPalette(id);
+    if (!validCustomPalette(colors)) return false;
+    // Do not change the live palette if the preference cannot be persisted.
     auto s = settings();
     s.setAtomicSyncRequired(true);
     QElapsedTimer timer;
     timer.start();
-    if (replaceCustom && s.value(QStringLiteral("customTheme/colors")).toStringList() != colors)
-        s.setValue(QStringLiteral("customTheme/colors"), colors);
     if (s.value(QStringLiteral("theme")).toString() != id)
         s.setValue(QStringLiteral("theme"), id);
     s.sync();
@@ -1153,34 +1076,12 @@ static bool persistAndApply(QApplication &app, const QString &id, const QStringL
     return applyPaletteSnapshot(app, id, colors);
 }
 
-bool applyLivePreference(QApplication &app, const QString &id) {
-    if (QThread::currentThread() != app.thread() || g_refreshing) return false;
-    return persistAndApply(app, id, lookupPalette(id), false);
-}
-
-bool applyLiveCustomPreference(QApplication &app, const QStringList &colors) {
-    return persistAndApply(app, QStringLiteral("custom"), colors, true);
-}
-
-bool applyLiveAccent(QApplication &app, const QString &color) {
-    if (QThread::currentThread() != app.thread() || g_refreshing || (!color.isEmpty() && !validPaletteColor(color))) return false;
-    if (color == g_accent) return true;
-    auto s = settings();
-    if (color.isEmpty()) s.remove(QStringLiteral("ui/accent"));
-    else s.setValue(QStringLiteral("ui/accent"), color);
-    s.sync();
-    if (s.status() != QSettings::NoError) return false;
-    g_accent = color;
-    g_sheetCurrent = false;  // same palette, other tokens
-    return applyPaletteSnapshot(app, g_current, QStringList(g_activeColors));
-}
-
 namespace {
 class LiveSheetBinding final : public QObject {
 public:
     explicit LiveSheetBinding(QWidget *widget) : QObject(widget) {
         QObject::connect(&events(), &ThemeEvents::themeChanged, this,
-                         [this, widget](quint64) { refresh(widget); });
+                         [this, widget] { refresh(widget); });
     }
     void refresh(QWidget *widget) const {
         if (render) setSheet(widget, render());
@@ -1197,11 +1098,6 @@ void setLiveSheet(QWidget *widget, std::function<QString()> render) {
     if (!binding) binding = new LiveSheetBinding(widget);
     binding->render = std::move(render);
     binding->refresh(widget);
-}
-
-void apply(QApplication &app) {
-    applyBase(app);
-    applySheet(app);
 }
 
 } // namespace theme

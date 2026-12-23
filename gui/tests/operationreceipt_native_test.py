@@ -9,21 +9,19 @@ code=r'''
 int main() {
     using namespace operations;
     Registry r;
-    const auto a=r.begin("tune-helper"), b=r.begin("health-reader");
+    const auto begin=[&r](const char *name){ return *r.tryBegin(name,{}); };
+    const auto a=begin("ryzen-curve-optimizer-helper"), b=begin("health-reader");
     assert(a!=b && r.active().size()==2);
     assert(r.transition(a,Phase::TimedOut));
     assert(!r.transition(a,Phase::OwnerGone));
     assert(r.active().size()==2);
-    assert(r.finish(b,Outcome::ReportedOk));
+    assert(r.finish(b));
     assert(r.active().size()==1);
-    assert(r.finish(a,Outcome::ReportedOk)); // a late success after timeout is not success
-    assert(r.history().back().outcome==Outcome::Unknown && r.active().empty());
-    assert(!r.finish(a,Outcome::ReportedOk));
-    const auto c=r.begin("restore");
+    assert(r.finish(a) && r.active().empty());
+    assert(!r.finish(a));
+    const auto c=begin("restore");
     assert(r.transition(c,Phase::OwnerGone) && r.active().size()==1);
-    assert(r.finish(c,Outcome::ReportedFailure));
-    for(int i=0;i<300;++i) r.finish(r.begin("test"),Outcome::NotStarted);
-    assert(r.history().size()==200 && r.active().empty());
+    assert(r.finish(c) && r.active().empty());
 }
 '''
 with tempfile.TemporaryDirectory() as d:

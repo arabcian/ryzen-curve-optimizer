@@ -140,7 +140,7 @@ RyzenAdvanced::RyzenAdvanced(QTabWidget *tabs, QVBoxLayout *outer, const QString
         addField("shaper", f);
         shaperGrid_ = panel;
     }
-    auto scalarGrid = [this](QWidget *panel) {
+    auto scalarGrid = [](QWidget *panel) {
         auto *grid = new QGridLayout(panel);
         grid->setHorizontalSpacing(14);
         grid->setVerticalSpacing(8);

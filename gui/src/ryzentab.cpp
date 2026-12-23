@@ -2,8 +2,6 @@
 #include "presetstorage.h"
 #include "unlock.h"
 #include <algorithm>
-#include <memory>
-#include <QFontMetrics>
 #include "cosearchdialog.h"
 #include "ryzentab.h"
 #include "onscreen.h"
@@ -50,21 +48,15 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPlainTextEdit>
-#include <QProgressBar>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QResizeEvent>
 #include <QSaveFile>
-#include <QSignalBlocker>
-#include <QSplitter>
-#include <QSpinBox>
-#include <QVariant>
 #include <QScrollArea>
 #include <QSet>
 #include <QStandardPaths>
 #include <QStyle>
-#include <QTabBar>
 #include <QTabWidget>
 #include <QGridLayout>
 #include <QVBoxLayout>
@@ -621,7 +613,6 @@ RyzenTab::RyzenTab(QWidget *parent) : QWidget(parent), layout_(ryzen::detect()) 
     bDel->setProperty("savedProfileAction", true);
     for (auto *button : {bAll, bCores, coSearch, bDel, previewCores, bClear}) button->setProperty("requiresUnlock", true);
     for (auto *button : {bCores, previewCores, bClear}) button->setProperty("perCoreAction", true);
-    perCoreApply_ = bCores;
     refreshLock_ = [this, acBox, modeBox, bSave, coSearch, profileCombo = profileCombo_](bool unlocked) {
         const bool searching = privileged::coSearchActive();
         acBox->setEnabled(unlocked || searching);
@@ -763,7 +754,6 @@ void RyzenTab::ensureCores() {
 
         // Row 0: title + quick fill
         auto *title = new QLabel(ccdName(ccd));
-        ccdTitles_[ccd] = title;
         theme::setLiveSheet(title, [accent] { return QStringLiteral("color:%1; font-weight:700; font-size:11pt; background:transparent;").arg(accent); });
         auto *fillBar = new QHBoxLayout;
         fillBar->setSpacing(6);

@@ -6,8 +6,7 @@
 #include <QString>
 
 namespace curvestate {
-/// `group` is "cpu" (the only curve this app manages); anything else is always "stock".
-QString current(const QString &group);
+QString current();
 /// The same with what was written: {"state", "kind"?, "fp"? (short fingerprint, not for stock), "values"?}.
-QJsonObject record(const QString &group);
+QJsonObject record();
 }

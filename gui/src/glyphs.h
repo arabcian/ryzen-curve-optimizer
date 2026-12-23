@@ -10,7 +10,6 @@
 #include <QIconEngine>
 #include <QLabel>
 #include <QPainter>
-#include <QPainterPath>
 #include <QPixmap>
 #include <QStyle>
 #include <QStyleOptionGroupBox>

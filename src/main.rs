@@ -11,8 +11,6 @@
 //!   {"op": "reset"}
 //!   {"op": "preview", "action": "set_coall", "params": {"value": -20}}
 //!       Also accepts set_coper_batch and reset. Validates without opening the SMU.
-//!   {"op": "readback_status"}
-//!       CPU identification only; no mailbox commands, no inferred live values.
 //!   {"op": "read_curve"}
 //!       Read the active offsets by physical SMU slot. No CO writes or journal updates.
 //!   {"op": "advanced_read" | "advanced_trial" | "advanced_preset", "params": {...}}
@@ -391,7 +389,6 @@ fn run() -> Value {
         "lock" => return unlock::lock(),
         _ => {}
     }
-    if op == "readback_status" { return readback_status(); }
     if op == "preview" {
         let action = obj.get("action").and_then(Value::as_str).unwrap_or("");
         return preview(action, params).unwrap_or_else(|Invalid(m)|

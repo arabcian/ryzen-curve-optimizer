@@ -636,7 +636,7 @@ CoSearchDialog::CoSearchDialog(QWidget *parent) : QDialog(parent), notifier_(new
         if (running_ && stopIfSuspended()) return;
         updateMeasurementPause();
         if (!running_ || pausedMeasurement_) return;
-        if (!applying_ && (trial_ || confirmPassed_) && curvestate::record("cpu") != expectedCurveRecord_) {
+        if (!applying_ && (trial_ || confirmPassed_) && curvestate::record() != expectedCurveRecord_) {
             note(tr("CPU curve was changed externally during this trial; cancelling."), theme::WARN); cancel(); return;
         }
         if (test_ && test_->state() != QProcess::NotRunning
@@ -1369,7 +1369,7 @@ std::optional<ryzen::Layout> CoSearchDialog::preflight(Mode mode) {
         return std::nullopt;
     }
     if (!acAvailable()) return std::nullopt;
-    if (curvestate::current("cpu") != "stock") {
+    if (curvestate::current() != "stock") {
         QMessageBox::warning(this, tr("Search locked"), tr("Reset the CPU curve to stock before searching. Existing offsets must not be overwritten.")); return std::nullopt;
     }
     // Require a stock record to avoid silently overwriting a saved curve.
@@ -1817,7 +1817,7 @@ void CoSearchDialog::resumeMeasurement() {
         note(tr("The power profile is still not \"%1\". The benchmark is still paused.").arg(measurementProfile_), theme::WARN);
         return;
     }
-    if (running_ && (trial_ || confirmPassed_) && curvestate::record("cpu") != expectedCurveRecord_) {
+    if (running_ && (trial_ || confirmPassed_) && curvestate::record() != expectedCurveRecord_) {
         reset(tr("CPU curve changed while the benchmark was paused."));
         return;
     }
@@ -2176,7 +2176,7 @@ void CoSearchDialog::gatherEvidence(const QJsonObject &journal, const Search &se
                 }
             }
             privileged::run(privileged::helperPath("health-reader"), QJsonObject{{"since", 0.0}}, this,
-                [this, records, previousIsCrashed, offsets, cores, then](const privileged::Result &k) mutable {
+                [records, previousIsCrashed, offsets, cores, then](const privileged::Result &k) mutable {
                     // 2. Machine checks the kernel found in the banks early in THIS boot: left there by the reset,
                     // so they belong to the boot before - used only when that is surely the crashed one.
                     if (k.ok() && previousIsCrashed) {
@@ -2201,7 +2201,7 @@ void CoSearchDialog::launch() {
     // Confirmation and recovery reset may have taken time. Recheck the
     // recorded stock state, AC and game ownership before starting a trial.
     if (!acAvailable()) { replay_.reset(); return; }
-    if (privileged::resourceActive(QStringLiteral("ryzen-curve-optimizer-helper")) || curvestate::current("cpu") != "stock") {
+    if (privileged::resourceActive(QStringLiteral("ryzen-curve-optimizer-helper")) || curvestate::current() != "stock") {
         replay_.reset();
         QMessageBox::warning(this,tr("Search locked"),tr("CPU curve or game tuning ownership changed before launch. No trial was started.")); return;
     }
@@ -2370,7 +2370,7 @@ void CoSearchDialog::step() {
         if (stopIfSuspended()) { reset(tr("Search interrupted by system suspend.")); return; }
         if (!r.ok()) { reset(tr("SMU write rejected: %1").arg(r.message())); return; }
         if (abort_) { reset(tr("Cancelled after in-flight write")); return; }
-        expectedCurveRecord_ = curvestate::record("cpu");
+        expectedCurveRecord_ = curvestate::record();
         if (expectedCurveRecord_.value("state").toString() != expectedCurve_) {
             reset(tr("The CPU curve journal does not match the benchmark candidate."));
             return;

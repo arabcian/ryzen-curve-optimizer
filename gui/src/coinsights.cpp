@@ -1,5 +1,4 @@
 #include "coinsights.h"
-#include "costrategy.h"
 
 #include <algorithm>
 

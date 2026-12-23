@@ -358,7 +358,6 @@ pub enum SmuError {
 }
 impl SmuError {
     pub fn message(&self) -> &str { match self { SmuError::Fatal(m) | SmuError::Rejected(m) => m } }
-    pub fn is_fatal(&self) -> bool { matches!(self, SmuError::Fatal(_)) }
 }
 
 fn rsp_text(r: u32) -> String {
@@ -824,7 +823,7 @@ mod tests {
         f.silent = true;
         let t = Instant::now();
         let e = mailbox(&mut f, s.mbox, s.op_all, 0, Duration::from_millis(60)).unwrap_err();
-        assert!(e.is_fatal());
+        assert!(matches!(e, SmuError::Fatal(_)));
         assert!(t.elapsed() < Duration::from_secs(1));
         assert!(selftest(&mut f, s.mbox, Duration::from_millis(60)).is_err());
     }
@@ -853,7 +852,7 @@ mod tests {
         let s = spec_for(Family::Phoenix);
         let mut w = Wire::new(s.mbox, 0, RSP_OK);
         let e = mailbox(&mut w, s.mbox, s.op_all, 0, Duration::from_millis(30)).unwrap_err();
-        assert!(e.is_fatal() && e.message().contains("busy"), "{e:?}");
+        assert!(matches!(e, SmuError::Fatal(_)) && e.message().contains("busy"), "{e:?}");
         assert!(w.writes.is_empty(), "{:?}", w.writes);
         assert!(selftest(&mut w, s.mbox, Duration::from_millis(30)).unwrap_err().contains("busy"));
         assert!(w.writes.is_empty(), "the self-test must not touch a busy mailbox either");
@@ -867,7 +866,7 @@ mod tests {
             let mut w = Wire::new(s.mbox, 0x1D, RSP_OK);
             w.fail_wr = Some(failing);
             let e = mailbox(&mut w, s.mbox, s.op_all, 0, Duration::from_millis(30)).unwrap_err();
-            assert!(e.is_fatal() && e.message().contains("SMN access"), "{e:?}");
+            assert!(matches!(e, SmuError::Fatal(_)) && e.message().contains("SMN access"), "{e:?}");
             assert_eq!(w.regs[&s.mbox.rsp], 0x1D, "rsp restored after a failed write to {failing:#x}");
         }
     }
@@ -878,12 +877,12 @@ mod tests {
         // Dead device before the command: nothing is written.
         let mut w = Wire::new(s.mbox, ALL_ONES, RSP_OK);
         let e = mailbox(&mut w, s.mbox, s.op_all, 0, Duration::from_millis(30)).unwrap_err();
-        assert!(e.is_fatal() && e.message().contains("0xFFFFFFFF"), "{e:?}");
+        assert!(matches!(e, SmuError::Fatal(_)) && e.message().contains("0xFFFFFFFF"), "{e:?}");
         assert!(w.writes.is_empty());
         // Device lost during the command: the "response" is not a firmware answer.
         let mut w = Wire::new(s.mbox, RSP_OK, ALL_ONES);
         let e = mailbox(&mut w, s.mbox, s.op_all, 0, Duration::from_millis(30)).unwrap_err();
-        assert!(e.is_fatal() && e.message().contains("0xFFFFFFFF"), "{e:?}");
+        assert!(matches!(e, SmuError::Fatal(_)) && e.message().contains("0xFFFFFFFF"), "{e:?}");
     }
 
     #[test]
@@ -951,10 +950,10 @@ mod tests {
     fn driver_status_classes() {
         assert_eq!(driver_status(1).unwrap(), 1);
         assert_eq!(driver_status(0xFE).unwrap(), 0xFE); // SMU's own code: handled by send()
-        assert!(driver_status(DRV_TIMEOUT).unwrap_err().is_fatal());
-        assert!(driver_status(DRV_PCI_FAILED).unwrap_err().is_fatal());
-        assert!(!driver_status(DRV_UNSUPPORTED).unwrap_err().is_fatal());
-        assert!(!driver_status(DRV_INVALID_ARG).unwrap_err().is_fatal());
+        assert!(matches!(driver_status(DRV_TIMEOUT).unwrap_err(), SmuError::Fatal(_)));
+        assert!(matches!(driver_status(DRV_PCI_FAILED).unwrap_err(), SmuError::Fatal(_)));
+        assert!(!matches!(driver_status(DRV_UNSUPPORTED).unwrap_err(), SmuError::Fatal(_)));
+        assert!(!matches!(driver_status(DRV_INVALID_ARG).unwrap_err(), SmuError::Fatal(_)));
         assert!(drv_io("command", io::Error::from_raw_os_error(libc::EPERM)).message().contains("lockdown"));
     }
 

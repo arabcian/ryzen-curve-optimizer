@@ -1531,10 +1531,6 @@ Bu arama silinsin ve çökme dışlamaları korunsun mu? İptal, günlüğü sak
             <translation>Salt okunur ACPI envanteri. Bildirilen aralıklar öneri değildir ve kararlılıkları doğrulanmamıştır.</translation>
         </message>
         <message>
-            <source>A successful read does not guarantee stability. Check the allowed range before testing.</source>
-            <translation>Başarılı okuma kararlılığı garanti etmez. Denemeden önce izin verilen aralığı kontrol edin.</translation>
-        </message>
-        <message>
             <source>Not reported</source>
             <translation>Bildirilmedi</translation>
         </message>
@@ -1897,74 +1893,6 @@ Bu arama silinsin ve çökme dışlamaları korunsun mu? İptal, günlüğü sak
         <message>
             <source>Table: %1</source>
             <translation>Tablo: %1</translation>
-        </message>
-        <message>
-            <source>Live settings</source>
-            <translation>Canlı ayarlar</translation>
-        </message>
-        <message>
-            <source>Feature</source>
-            <translation>Özellik</translation>
-        </message>
-        <message>
-            <source>Experimental mobile profile</source>
-            <translation>Deneysel mobil profil</translation>
-        </message>
-        <message>
-            <source>Write candidate</source>
-            <translation>Yazma adayı</translation>
-        </message>
-        <message>
-            <source>Read only. No verified write profile for this firmware and feature.</source>
-            <translation>Salt okunur. Bu ürün yazılımı ve özellik için doğrulanmış yazma profili yok.</translation>
-        </message>
-        <message>
-            <source>Curve Shaper offsets</source>
-            <translation>Curve Shaper ofsetleri</translation>
-        </message>
-        <message>
-            <source>Minimum</source>
-            <translation>En düşük</translation>
-        </message>
-        <message>
-            <source>Low</source>
-            <translation>Düşük</translation>
-        </message>
-        <message>
-            <source>Medium</source>
-            <translation>Orta</translation>
-        </message>
-        <message>
-            <source>High</source>
-            <translation>Yüksek</translation>
-        </message>
-        <message>
-            <source>Maximum</source>
-            <translation>En yüksek</translation>
-        </message>
-        <message>
-            <source>Offsets</source>
-            <translation>Ofsetler</translation>
-        </message>
-        <message>
-            <source>Cold: %1</source>
-            <translation>Soğuk: %1</translation>
-        </message>
-        <message>
-            <source>Moderate: %1 · Hot: %2</source>
-            <translation>Ilık: %1 · Sıcak: %2</translation>
-        </message>
-        <message>
-            <source>points</source>
-            <translation>puan</translation>
-        </message>
-        <message>
-            <source>Current value</source>
-            <translation>Geçerli değer</translation>
-        </message>
-        <message>
-            <source>Trial range</source>
-            <translation>Deneme aralığı</translation>
         </message>
         <message>
             <source>ACPI AOD inventory</source>
@@ -4082,26 +4010,6 @@ Tüm çekirdekler aynı sırayı bildiriyor.</translation>
             <translation>Sahip kapandı; süreç hâlâ izleniyor</translation>
         </message>
         <message>
-            <source>Exited; outcome unknown</source>
-            <translation>Sonlandı; sonuç bilinmiyor</translation>
-        </message>
-        <message>
-            <source>Exited; helper reported OK (not independent verification)</source>
-            <translation>Sonlandı; yardımcı başarılı bildirdi (bağımsız doğrulama değil)</translation>
-        </message>
-        <message>
-            <source>Exited; helper reported failure</source>
-            <translation>Sonlandı; yardımcı hata bildirdi</translation>
-        </message>
-        <message>
-            <source>Failed to start</source>
-            <translation>Başlatılamadı</translation>
-        </message>
-        <message>
-            <source>Rejected: conflicting resource reservation</source>
-            <translation>Reddedildi: çakışan kaynak rezervasyonu</translation>
-        </message>
-        <message>
             <source>CO Search session</source>
             <translation>CO Arama oturumu</translation>
         </message>
@@ -4365,42 +4273,6 @@ Tüm çekirdekler aynı sırayı bildiriyor.</translation>
         <message>
             <source>Custom palette</source>
             <translation>Özel palet</translation>
-        </message>
-        <message>
-            <source>Text</source>
-            <translation>Metin</translation>
-        </message>
-        <message>
-            <source>Secondary text</source>
-            <translation>İkincil metin</translation>
-        </message>
-        <message>
-            <source>Muted text</source>
-            <translation>Soluk metin</translation>
-        </message>
-        <message>
-            <source>Status text</source>
-            <translation>Durum metni</translation>
-        </message>
-        <message>
-            <source>Focus / indicator</source>
-            <translation>Odak / gösterge</translation>
-        </message>
-        <message>
-            <source>Input placeholder</source>
-            <translation>Giriş yer tutucusu</translation>
-        </message>
-        <message>
-            <source>Disabled text (exempt)</source>
-            <translation>Devre dışı metin (muaf)</translation>
-        </message>
-        <message>
-            <source>Selection text</source>
-            <translation>Seçim metni</translation>
-        </message>
-        <message>
-            <source>Chart mark</source>
-            <translation>Grafik işareti</translation>
         </message>
     </context>
     <context>

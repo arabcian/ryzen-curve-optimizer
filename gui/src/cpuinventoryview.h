@@ -23,7 +23,7 @@
 class CpuInventoryView final : public QWidget {
     Q_DECLARE_TR_FUNCTIONS(CpuInventoryView)
 public:
-    enum class Kind { Capabilities, AodRanges, AdvancedLive };
+    enum class Kind { Capabilities, AodRanges };
 
     explicit CpuInventoryView(Kind kind, QWidget *parent = nullptr)
         : QWidget(parent), kind_(kind)
@@ -35,8 +35,7 @@ public:
         status_->setWordWrap(true);
         layout->addWidget(status_);
         tree_ = new QTreeWidget(this);
-        tree_->setObjectName(kind == Kind::Capabilities ? "cpuCapabilitiesTree" :
-                             kind == Kind::AodRanges ? "acpiAodTree" : "advancedLiveTree");
+        tree_->setObjectName(kind == Kind::Capabilities ? "cpuCapabilitiesTree" : "acpiAodTree");
         tree_->setHeaderLabels({tr("Item"), tr("Value"), tr("Details")});
         tree_->setAlternatingRowColors(true);
         tree_->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -99,8 +98,6 @@ public:
         return true;
     }
 
-    void setAdvancedFeature(const QString &feature) { advancedFeature_ = feature; }
-
     void finishRead(const QJsonObject &reply, const QString &error = {}) {
         pending_ = false;
         raw_ = reply;
@@ -113,12 +110,9 @@ public:
         }
         status_->setText(kind_ == Kind::Capabilities
             ? tr("Read-only snapshot. Mapped features are not proof of write support; factory limits are not rollback values.")
-            : kind_ == Kind::AodRanges
-                ? tr("Read-only ACPI inventory. Reported ranges are not recommended or verified stable settings.")
-                : tr("A successful read does not guarantee stability. Check the allowed range before testing."));
+            : tr("Read-only ACPI inventory. Reported ranges are not recommended or verified stable settings."));
         if (kind_ == Kind::Capabilities) capabilities(reply);
-        else if (kind_ == Kind::AodRanges) aodRanges(reply);
-        else advancedLive(reply);
+        else aodRanges(reply);
         tree_->scrollToTop();
     }
 
@@ -339,44 +333,6 @@ private:
         parameters(aod, discovery.value("parameters"));
     }
 
-    void advancedLive(const QJsonObject &reply) {
-        auto *summary = section(tr("Live settings"));
-        row(summary, tr("Feature"), featureName(advancedFeature_));
-        const auto qualified = reply.value("qualified");
-        row(summary, tr("Experimental mobile profile"), value(reply.value("experimental_chiplet")));
-        row(summary, tr("Write candidate"), value(qualified),
-            qualified.isBool() && !qualified.toBool() ? tr("Read only. No verified write profile for this firmware and feature.") : QString());
-        const auto setting = reply.value("live").toObject().value(advancedFeature_);
-        if (advancedFeature_ == "shaper") {
-            auto *curve = section(tr("Curve Shaper offsets"));
-            const QStringList bands{tr("Minimum"), tr("Low"), tr("Medium"), tr("High"), tr("Maximum")};
-            const auto rows = setting.toArray();
-            if (rows.size() != bands.size()) {
-                row(curve, tr("Offsets"), unavailable());
-                return;
-            }
-            for (int i = 0; i < bands.size(); ++i) {
-                const auto points = rows.at(i).toArray();
-                row(curve, bands.at(i),
-                    points.size() == 3 ? tr("Cold: %1").arg(value(points.at(0))) : unavailable(),
-                    points.size() == 3 ? tr("Moderate: %1 · Hot: %2").arg(value(points.at(1)), value(points.at(2))) : unavailable());
-            }
-        } else {
-            QString unit;
-            if (advancedFeature_ == "igpu") unit = tr("points");
-            else if (advancedFeature_ == "fmax") unit = "MHz";
-            else if (advancedFeature_ == "tdc" || advancedFeature_ == "edc") unit = "A";
-            else if (advancedFeature_ == "tctl") unit = "°C";
-            else if (advancedFeature_ == "scalar") unit = "×";
-            else if (advancedFeature_ == "ppt" || advancedFeature_ == "stapm" ||
-                     advancedFeature_ == "fast" || advancedFeature_ == "slow") unit = "W";
-            row(summary, tr("Current value"), value(setting, unit));
-            const auto bounds = reply.value("trial_bounds").toArray();
-            if (qualified.toBool() && bounds.size() == 2)
-                row(summary, tr("Trial range"), value(bounds[0], unit) + " – " + value(bounds[1], unit));
-        }
-    }
-
     void aodRanges(const QJsonObject &reply) {
         auto *summary = section(tr("ACPI AOD inventory"));
         field(summary, reply, "read_only", tr("Read-only"));
@@ -387,7 +343,6 @@ private:
     }
 
     Kind kind_;
-    QString advancedFeature_;
     bool pending_ = false;
     QJsonObject raw_;
     QLabel *status_;

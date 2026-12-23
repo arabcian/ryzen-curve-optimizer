@@ -356,8 +356,8 @@ QJsonObject CpuStressBox::record(const QString &verdict) const {
 
 void CpuStressBox::launch() {
     id_ = QDateTime::currentSecsSinceEpoch();
-    curve_ = curvestate::current(QStringLiteral("cpu"));  // what the result is about: the curve in effect at the start
-    curveRecord_ = curvestate::record(QStringLiteral("cpu"));
+    curve_ = curvestate::current();  // what the result is about: the curve in effect at the start
+    curveRecord_ = curvestate::record();
     coreOf_.clear();
     if (curveRecord_.contains(QStringLiteral("values"))) {
         const ryzen::Layout l = ryzen::detect();

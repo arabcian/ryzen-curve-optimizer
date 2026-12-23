@@ -1,7 +1,6 @@
 #pragma once
 // Local evidence archive, deliberately separate from the recovery journal.
 #include "diagsources.h"
-#include <QFile>
 #include <QMap>
 #include <QCoreApplication>
 #include <QStringList>

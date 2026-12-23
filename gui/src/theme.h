@@ -33,31 +33,21 @@ inline constexpr int GAP_XS = 4, GAP_S = 8, GAP_M = 12, GAP_L = 16, GAP_XL = 24;
 /// Control height: buttons, line edits, combos and spin boxes on one row line up.
 inline constexpr int CONTROL_H = 24;
 /// Type scale (points at the default 9 pt; the typography preference scales all four).
-inline constexpr int TITLE_PT = 13, SECTION_PT = 10, BODY_PT = FONT_PT, SMALL_PT = 8;
+inline constexpr int SECTION_PT = 10, SMALL_PT = 8;
 /// Premade palettes: (id, display name), in menu order.
 QList<QPair<QString, QString>> themes();
 QString currentTheme();
 /// Three-colour preview for the theme combobox; no theme changes or I/O.
 QIcon themePreviewIcon(const QString &id);
-/// Density is a startup presentation preference; no hardware state changes.
-bool compactDensity();
-bool saveCompactDensity(bool compact);
-/// Accent colour used instead of the palette's own, with every palette ("#rrggbb"; empty: the palette's own).
-/// Saved and applied in place; adjusted per palette until it is readable there.
-QString accentPreference();
-bool applyLiveAccent(QApplication &app, const QString &color);
 struct Typography { QString family, numericFamily; int points = FONT_PT; };
 /// Titles of pages, cards and groups: the accent, which every palette keeps readable on its
 /// surfaces. Light palettes keep the text colour.
 const char *heading();
 Typography typographyPreference();
-bool saveTypography(const Typography &value);
 /// Reads the saved choice (~/.config/ryzen-curve-optimizer/gui.ini) and sets the tokens.
 void load();
-bool saveTheme(const QString &id);
 QStringList paletteColors(const QString &id);
-QStringList paletteTokenNames();
-struct ContrastCheck { QString role, foreground, background; double ratio, target; bool exempt = false; };
+struct ContrastCheck { double ratio, target; bool exempt = false; };
 /// WCAG sRGB contrast for opaque colors; invalid palette -> no checks.
 double contrastRatio(const QColor &a, const QColor &b);
 QColor contrastingTextColor(const QColor &background);
@@ -66,7 +56,6 @@ bool validPaletteColor(const QString &color);
 bool validCustomPalette(const QStringList &colors);
 /// Draft-only correction of the audited opaque token pairs; no settings or hardware writes.
 std::optional<QStringList> repairPaletteContrast(const QStringList &colors);
-bool saveCustomPalette(const QStringList &colors);
 /// Quit, then start again in place with the window open (main() does the exec).
 void setRestartGuard(std::function<bool()> guard);
 void requestRestart();
@@ -79,26 +68,19 @@ QString banner(const char *color, const QString &selector = QString());
 class ThemeEvents : public QObject {
     Q_OBJECT
 Q_SIGNALS:
-    void themeChanged(quint64 revision);
+    void themeChanged();
 };
 ThemeEvents &events();
-quint64 revision();
 /// Presentation-only refresh bound to the receiver lifetime. Register once at
 /// construction; callbacks must not read hardware, mutate drafts or persist settings.
 void bindPresentation(QObject *owner, std::function<void()> refresh);
-qint64 lastLiveRefreshNanos();
-/// In-memory live change for migrated workspaces, not a persistent preference.
-/// Callers must refresh cached semantic icons/brushes/local styles on the signal.
-bool applyLivePalette(QApplication &app, const QString &id);
 /// Persist the selected palette and apply the same validated snapshot in-place.
 /// An invalid palette or failed settings sync leaves the running theme unchanged.
 bool applyLivePreference(QApplication &app, const QString &id);
-bool applyLiveCustomPreference(QApplication &app, const QStringList &colors);
 /// Replaceable presentation-only stylesheet binding; one callback per widget.
 /// Capture immutable state by value, or read current presentation state at refresh.
 void setLiveSheet(QWidget *widget, std::function<QString()> render);
-void apply(QApplication &app);
-// The same in two steps, for start-up: with the application style sheet already set, every
+// Base style and style sheet, set in two steps at start-up: with the application style sheet already set, every
 // addWidget()/addTab() while the window is being built re-matches the whole sheet against the
 // subtree it moves (about two thirds of the constructor's time). main() builds the window
 // between the two calls, so each widget is matched once.

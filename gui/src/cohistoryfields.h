@@ -2,7 +2,6 @@
 // Read-only evidence accounting. A pass is an observation, never a stability guarantee.
 #include <cstddef>
 #include <map>
-#include <set>
 #include <string>
 #include <tuple>
 #include <vector>

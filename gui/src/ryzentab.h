@@ -10,7 +10,6 @@
 #include <functional>
 #include <optional>
 
-class QButtonGroup;
 class QBoxLayout;
 class QCheckBox;
 class QComboBox;
@@ -144,11 +143,9 @@ private:
     bool fillingFields_ = false;                       // a live read is writing the fields
     bool coallEdited_ = false, slotsEdited_ = false;   // typed since the last live read, load or apply
     QLabel *liveNote_ = nullptr, *coreNote_ = nullptr, *mapNote_ = nullptr;
-    QPushButton *perCoreApply_ = nullptr;
     bool liveReadPending_ = false, liveReadInFlight_ = false;
     QString liveReadToken_;       // co-state.json identity at the last successful live read
     qint64 liveReadSuspend_ = -1;  // suspend offset at that read
-    QMap<int, QLabel *> ccdTitles_;
     QString x3dMode_;
     QString cppcPrevMode_;                                      // mode at the previous refresh
     QMap<int, QList<std::optional<int>>> cppcPrevLive_;         // per CCD: live ranks at the previous refresh

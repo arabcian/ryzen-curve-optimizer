@@ -422,14 +422,6 @@ impl Setting {
         self.related_window(n,n,dragon,|key|limit(key).ok().map(i64::from))
             .map(|_|()).ok_or_else(||"Related limit missing or target crosses an active limit".into())
     }
-    // After an interrupted row write, each row must be ours or the original.
-    pub fn owns(&self,original:&Self,live:&Self)->bool {
-        match (self,original,live) {
-            (Self::Shaper(target),Self::Shaper(old),Self::Shaper(now))=>
-                (0..5).all(|i|now[i]==target[i] || now[i]==old[i]),
-            _=>live==self || live==original,
-        }
-    }
     /// Every value lies between `a` and `b` (inclusive): a full, partial or
     /// clamped step of the change from `a` to `b`.
     pub fn between(&self, a:&Self, b:&Self)->bool {
@@ -542,8 +534,6 @@ mod tests {
         assert!(!Ppt(94).allowed(&Ppt(100)));
         assert!(!Scalar(2).allowed(&Scalar(1)));
         assert!(!Fast(20).allowed(&Slow(21)));
-        assert!(Ppt(95).owns(&Ppt(100),&Ppt(95)));
-        assert!(!Ppt(95).owns(&Ppt(100),&Ppt(97)));
         assert!(!Stapm(15).allowed(&Stapm(20)));
         assert!(Fmax(4900).allowed(&Fmax(5000)));
         assert!(!Fmax(5100).allowed(&Fmax(5000)));
@@ -554,10 +544,6 @@ mod tests {
         let mut matrix=[[0i8;3];5];
         matrix[4][2] = -5;
         assert!(Shaper(matrix).allowed(&Shaper([[0;3];5])));
-        let mut mixed=matrix;
-        mixed[0][0] = -2;
-        assert!(Shaper(mixed).owns(&Shaper([[0;3];5]),&Shaper(matrix)));
-        assert!(!Shaper(matrix).owns(&Shaper([[0;3];5]),&Shaper(mixed)));
         matrix[4][2] = -21;
         assert!(!Shaper(matrix).allowed(&Shaper([[0;3];5])));
         assert!(serde_json::from_str::<super::Setting>(r#"{"shaper":[[0,0,0]]}"#).is_err());

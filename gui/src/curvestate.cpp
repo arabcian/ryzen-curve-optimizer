@@ -17,9 +17,8 @@ static QString bootId() {
     return f.open(QIODevice::ReadOnly) ? QString::fromLatin1(f.readAll()).trimmed() : QString();
 }
 
-QJsonObject record(const QString &group) {
+QJsonObject record() {
     const QJsonObject stock{{"state", QStringLiteral("stock")}};
-    if (group != QLatin1String("cpu")) return stock;
     const QFileInfo localState(QStringLiteral("/run/ryzen-curve-optimizer/co-state.json"));
     const QFileInfo centurionState(QStringLiteral("/run/centurion/co-state.json"));
     if (centurionState.exists() && (!localState.exists() || centurionState.lastModified() >= localState.lastModified()))
@@ -31,7 +30,7 @@ QJsonObject record(const QString &group) {
     const QString boot = bootId();
     for (const QByteArray &line : f.readAll().split('\n')) {
         const QJsonObject o = QJsonDocument::fromJson(line).object();
-        if (o.isEmpty() || o.value("boot").toString() != boot || o.value("kind").toString() == QLatin1String("gpu_curve")) continue;
+        if (o.isEmpty() || o.value("boot").toString() != boot) continue;
         QString st = o.value("state").toString();
         if (st == QLatin1String("reset")) st = QStringLiteral("stock");
         QJsonObject curve{{"state", st}, {"kind", o.value("kind")}};
@@ -43,6 +42,6 @@ QJsonObject record(const QString &group) {
     return recs.isEmpty() ? stock : recs.last().curve;
 }
 
-QString current(const QString &group) { return record(group).value("state").toString(); }
+QString current() { return record().value("state").toString(); }
 
 }  // namespace curvestate
