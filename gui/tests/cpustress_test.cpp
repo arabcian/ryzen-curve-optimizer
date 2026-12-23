@@ -91,6 +91,8 @@ int main(int argc, char **argv) {
     CHECK(isCpuFault("mce") && isCpuFault("lockup") && !isCpuFault("xid") && !isCpuFault("nvme"));
     CHECK(eventCpu("mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5: be00000000800400") == 3);
     CHECK(eventCpu("watchdog: BUG: soft lockup - CPU#12 stuck for 22s! [stress:1234]") == 12);
+    CHECK(eventCpu("[Hardware Error]: CPU:5 (19:61:2) MC5_STATUS[-|CE|MiscV|AddrV]: 0x9c2040000000010b") == 5);
+    CHECK(eventCpu("NMI watchdog: Watchdog detected hard LOCKUP on cpu 7") == 7);
     CHECK(eventCpu("mce: [Hardware Error]: Machine check events logged") == -1);
 
     // Storage: a running record is replaced by its own result, another run's is not touched.

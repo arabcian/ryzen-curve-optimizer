@@ -219,13 +219,27 @@ fn reference_on(cpu: usize, load: Work) -> Result<Vec<u64>, String> {
 }
 
 /// The reference hashes, from two CPUs at once (a third on disagreement). A CPU outvoted on a seed is
-/// returned with it as wrong. Err when no two agree.
-fn reference(load: Work, candidates: &[usize]) -> Result<(Vec<u64>, Vec<Wrong>), String> {
+/// returned with it as wrong. Err when no two agree or a run could not be made.
+fn reference(load: Work, candidates: &[usize]) -> Result<(Vec<u64>, Vec<Wrong>), RefError> {
     reference_by(candidates, move |c| reference_on(c, load))
 }
 
+/// Why there are no references: the CPUs disagree (an error of the CPU) or a run could not be made.
+#[derive(Debug, PartialEq)]
+enum RefError { Disagree(String), Init(String) }
+
+impl RefError {
+    /// Prints the `end` line; returns the exit code.
+    fn end(&self) -> i32 {
+        match self {
+            RefError::Disagree(e) => end("fail", 0.0, 0, 1, &[], e),
+            RefError::Init(e) => end("init_failed", 0.0, 0, 0, &[], e),
+        }
+    }
+}
+
 /// `reference` for any work: `on(cpu)` computes every reference hash pinned to that CPU.
-fn reference_by<F>(candidates: &[usize], on: F) -> Result<(Vec<u64>, Vec<Wrong>), String>
+fn reference_by<F>(candidates: &[usize], on: F) -> Result<(Vec<u64>, Vec<Wrong>), RefError>
 where F: Fn(usize) -> Result<Vec<u64>, String> + Copy + Send + 'static {
     let mut picks: Vec<usize> = Vec::new();
     for &c in [candidates.first(), candidates.last()].into_iter().flatten().chain(candidates.iter()) {
@@ -236,11 +250,11 @@ where F: Fn(usize) -> Result<Vec<u64>, String> + Copy + Send + 'static {
         hs.into_iter().map(|h| h.join().map_err(|_| "reference thread panicked".to_string())?).collect()
     };
     let first: Vec<usize> = picks.iter().take(2).copied().collect();
-    let mut res = run(&first)?;
+    let mut res = run(&first).map_err(RefError::Init)?;
     let mut used = first.clone();
     if res.len() == 2 && res[0] != res[1] {
-        let Some(&third) = picks.get(2) else { return Err(format!("the reference runs on CPU {} and {} disagree", used[0], used[1])) };
-        res.extend(run(&[third])?);
+        let Some(&third) = picks.get(2) else { return Err(RefError::Disagree(format!("the reference runs on CPU {} and {} disagree", used[0], used[1]))) };
+        res.extend(run(&[third]).map_err(RefError::Init)?);
         used.push(third);
     }
     let mut refs = Vec::new();
@@ -248,7 +262,7 @@ where F: Fn(usize) -> Result<Vec<u64>, String> + Copy + Send + 'static {
     for s in 0..res[0].len() {
         let vals: Vec<u64> = res.iter().map(|r| r[s]).collect();
         let Some(&v) = vals.iter().find(|&&v| vals.iter().filter(|&&w| w == v).count() * 2 > vals.len()) else {
-            return Err(format!("the reference runs on CPU {used:?} disagree"));
+            return Err(RefError::Disagree(format!("the reference runs on CPU {used:?} disagree")));
         };
         for (i, &w) in vals.iter().enumerate() { if w != v { wrong.push((0.0, used[i], s as u64, v, w)); } }
         refs.push(v);
@@ -341,7 +355,7 @@ fn run(a: &Args) -> i32 {
     cand.extend(firsts.iter().filter(|c| !tested.contains(c)));
     let (refs, outvoted) = match reference(load, &cand) {
         Ok(r) => r,
-        Err(e) => return end("fail", 0.0, 0, 1, &[], &e),
+        Err(e) => return e.end(),
     };
     let t0 = Instant::now();
     emit(&json!({"ev": "start", "mode": if a.per_core { "percore" } else { "allcore" }, "load": load.name(),
@@ -652,6 +666,21 @@ mod tests {
         let (refs, wrong) = reference(Work::Load(Load::Sse), &cpus).unwrap();
         assert_eq!(refs.len(), NSEEDS as usize);
         assert!(wrong.is_empty());
+    }
+
+    #[test]
+    fn only_disagreeing_references_blame_the_cpu() {
+        let pin = reference_by(&[0, 1], |_| Err("pin".into())).unwrap_err();
+        assert_eq!(pin, RefError::Init("pin".into()));
+        assert_eq!(pin.end(), 3);
+        // The tie-breaker cannot be pinned either: still no evidence against the CPU.
+        let third = reference_by(&[0, 1, 2], |c| if c == 1 { Err("pin".into()) } else { Ok(vec![c as u64]) });
+        assert_eq!(third, Err(RefError::Init("pin".into())));
+        for cpus in [&[0, 1][..], &[0, 1, 2]] {
+            let e = reference_by(cpus, |c| Ok(vec![c as u64])).unwrap_err();
+            assert!(matches!(e, RefError::Disagree(_)));
+            assert_eq!(e.end(), 1);
+        }
     }
 }
 

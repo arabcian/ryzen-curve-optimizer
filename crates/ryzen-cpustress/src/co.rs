@@ -266,7 +266,7 @@ pub fn run(a: &Args) -> i32 {
     cand.extend(firsts.iter().filter(|c| !tested.contains(c)));
     let (refs, outvoted) = match reference_by(&cand, reference_on) {
         Ok(r) => r,
-        Err(e) => return end("fail", 0.0, 0, 1, &[], &e),
+        Err(e) => return e.end(),
     };
     let t0 = Instant::now();
     let span = timing(a.seconds);

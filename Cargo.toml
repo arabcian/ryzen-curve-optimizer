@@ -28,3 +28,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The stress kernels run billions of SIMD steps: unoptimised, `cargo test` takes hours.
+[profile.dev.package.ryzen-cpustress]
+opt-level = 3

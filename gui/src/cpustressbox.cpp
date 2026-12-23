@@ -335,6 +335,10 @@ QJsonObject CpuStressBox::record(const QString &verdict) const {
     QJsonArray cpus;
     for (int c : run_state_.cpus) cpus.append(c);
     if (!cpus.isEmpty()) o[QStringLiteral("cpus")] = cpus;
+    if (tempMin_ <= tempMax_) {
+        o[QStringLiteral("temp_min")] = tempMin_;
+        o[QStringLiteral("temp_max")] = tempMax_;
+    }
     if (!profileHash_.isEmpty()) o[QStringLiteral("profile_hash")] = profileHash_;
     // What was really written (the curve journal), not only its name: a profile saved again under the same
     // name with other offsets keeps its own fingerprint, and a crash shows the offset of the core under load.
@@ -367,6 +371,8 @@ void CpuStressBox::launch() {
         if (f.open(QIODevice::ReadOnly) && f.size() < 256 * 1024) profileHash_ = cpustress::profileHash(f.readAll());
     }
     run_state_ = {};
+    tempMin_ = 1e9;
+    tempMax_ = -1e9;
     partial_.clear();
     cancelled_ = false;
     faults_ = 0;

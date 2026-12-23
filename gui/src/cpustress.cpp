@@ -96,7 +96,7 @@ bool feed(Run &r, const QString &line) {
 bool isCpuFault(const QString &kind) { return kind == QLatin1String("mce") || kind == QLatin1String("lockup"); }
 
 int eventCpu(const QString &text) {
-    static const QRegularExpression re(QStringLiteral(R"(\bCPU ?#?(\d{1,4})\b)"));
+    static const QRegularExpression re(QStringLiteral(R"(\bCPU ?[:#]?(\d{1,4})\b)"), QRegularExpression::CaseInsensitiveOption);
     const QRegularExpressionMatch m = re.match(text);
     return m.hasMatch() ? m.captured(1).toInt() : -1;
 }

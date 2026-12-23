@@ -153,25 +153,21 @@ public:
             tabs->setTabEnabled(stressIndex, !privileged::coSearchActive());
         });
         root->addWidget(tabs, 1);
+        theme::setRestartGuard([this] { return readyToExit(); });  // a deferred restart must not wait for the next exit
         resize(1200, 760);
     }
 
-    /// CO Search ends in an orderly reset first; false while it still runs.
+    /// CO Search ends in an orderly reset first; false while it or another helper write still runs.
     bool prepareForSignalExit() {
         bool ready = true;
         for (auto *dialog : findChildren<CoSearchDialog *>())
             if (!dialog->prepareForShutdown()) ready = false;
-        return ready;
+        return signalExit_ = ready && privileged::activeOperations().isEmpty();
     }
 
 protected:
     void closeEvent(QCloseEvent *e) override {
-        QStringList active = privileged::activeOperations();
-        if (stress_->operationActive()) active << tr("CPU Test");
-        if (ryzen_->trialActive()) active << tr("Curve trial");
-        if (!active.isEmpty()) {
-            QMessageBox::information(this, tr("Exit deferred"), tr("Finish the active operations before exiting Ryzen Curve Optimizer.")
-                                     + QStringLiteral("\n\n") + active.join(QLatin1Char('\n')));
+        if (!signalExit_ && !readyToExit()) {
             e->ignore();
             return;
         }
@@ -180,6 +176,18 @@ protected:
     }
 
 private:
+    bool readyToExit() {
+        QStringList active = privileged::activeOperations();
+        if (stress_->operationActive()) active << tr("CPU Test");
+        if (ryzen_->trialActive()) active << tr("Curve trial");
+        if (!active.isEmpty()) {
+            QMessageBox::information(this, tr("Exit deferred"), tr("Finish the active operations before exiting Ryzen Curve Optimizer.")
+                                     + QStringLiteral("\n\n") + active.join(QLatin1Char('\n')));
+            return false;
+        }
+        return true;
+    }
+
     QComboBox *languageBox() {
         auto *box = new QComboBox;
         box->setToolTip(tr("Interface language. Applied by restarting the app."));
@@ -239,6 +247,7 @@ private:
 
     RyzenTab *ryzen_ = nullptr;
     CpuStressBox *stress_ = nullptr;
+    bool signalExit_ = false;  // the CPU test ends with the window, recorded as interrupted
 };
 
 // SIGTERM (shutdown, `kill`), SIGHUP (terminal/session gone) and SIGINT end CO Search with its reset
@@ -260,6 +269,7 @@ static void installQuitSignals(QCoreApplication &app, MainWindow &window) {
         };
         // Start listening before the first cancellation can change operation state.
         QObject::connect(&operations::events(), &operations::Events::changed, &window, finish, Qt::QueuedConnection);
+        QObject::connect(&operations::events(), &operations::Events::helperChanged, &window, finish, Qt::QueuedConnection);
         finish();
     });
     struct sigaction sa {};
