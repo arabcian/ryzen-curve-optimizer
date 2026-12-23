@@ -4270,10 +4270,6 @@ Tüm çekirdekler aynı sırayı bildiriyor.</translation>
             <source>Follow KDE Plasma</source>
             <translation>KDE Plasma’yı izle</translation>
         </message>
-        <message>
-            <source>Custom palette</source>
-            <translation>Özel palet</translation>
-        </message>
     </context>
     <context>
         <name>unlock::Manager</name>

@@ -82,12 +82,12 @@ QString smuSheet() {
         QWidget#smuTelemetry QTableView::item:disabled { color: %5; }
         QWidget#smuTelemetry QHeaderView::section { font-size: %4pt; padding: 0 4px; }
         QFrame#smuLiveIndicator { background: %3; border-radius: 3px; }
-    )").arg(theme::BG1, theme::BORDER_SOFT, theme::OK).arg(theme::typographyPreference().points).arg(theme::MUTED);
+    )").arg(theme::BG1, theme::BORDER_SOFT, theme::OK).arg(theme::FONT_PT).arg(theme::MUTED);
 }
 
 QFont numberFont() {
     QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    font.setPointSize(theme::typographyPreference().points);
+    font.setPointSize(theme::FONT_PT);
     return font;
 }
 
@@ -208,7 +208,7 @@ QTableWidget *table(const QStringList &rows, const QStringList &columns, const Q
     header->setMinimumSectionSize(0);
     header->setSectionResizeMode(QHeaderView::Fixed);
     QFont labelFont = view->font();
-    labelFont.setPointSize(theme::typographyPreference().points);
+    labelFont.setPointSize(theme::FONT_PT);
     const QFontMetrics labels(labelFont);
     labelFont.setBold(true);
     const QFontMetrics headings(labelFont);

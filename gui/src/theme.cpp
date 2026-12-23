@@ -6,7 +6,6 @@
 #include <QFileInfo>
 #include <QFileSystemWatcher>
 #include <QFontMetrics>
-#include <QFontDatabase>
 #include <algorithm>
 #include <QIcon>
 #include <QPainter>
@@ -20,7 +19,6 @@
 #include <QScopedValueRollback>
 #include <QSet>
 #include <QStandardPaths>
-#include <QRegularExpression>
 #include <array>
 #include <QStyleFactory>
 #include <QThread>
@@ -186,10 +184,6 @@ bool g_sheetCurrent = false;
 std::array<std::array<char, 8>, 19> activeStorage{};
 bool g_refreshing = false;
 bool g_restart = false;
-QString g_accent;  // "#rrggbb" laid over the palette's own accent; empty: none
-bool g_compact = false;
-Typography g_typography;
-QString g_numericFamily;
 std::function<bool()> g_restartGuard;
 QSettings settings() {
     return QSettings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("ryzen-curve-optimizer"), QStringLiteral("gui"));
@@ -210,16 +204,10 @@ QList<QPair<QString, QString>> themes() {
     if (plasmaSession())
         out.append({PLASMA_ID, QCoreApplication::translate("theme", "Follow KDE Plasma")});
     for (const Palette &p : PALETTES) out.append({QString::fromLatin1(p.id), QString::fromUtf8(p.name)});
-    if (validCustomPalette(settings().value(QStringLiteral("customTheme/colors")).toStringList()))
-        out.append({QStringLiteral("custom"), QCoreApplication::translate("theme", "Custom palette")});
     return out;
 }
 static QStringList lookupPalette(const QString &id) {
     if (id == PLASMA_ID) return plasmaSession() ? plasmaPalette() : QStringList{};
-    if (id == QLatin1String("custom")) {
-        const auto colors = settings().value(QStringLiteral("customTheme/colors")).toStringList();
-        return validCustomPalette(colors) ? colors : QStringList{};
-    }
     for (const Palette &p : PALETTES) if (id == QLatin1String(p.id)) {
         QStringList result;
         for (const char *c : p.c) result << QString::fromLatin1(c);
@@ -232,19 +220,7 @@ QStringList paletteColors(const QString &id) {
     return colors.isEmpty() ? lookupPalette(QStringLiteral("graphite")) : colors;
 }
 
-bool validPaletteColor(const QString &color) {
-    static const QRegularExpression rgb(QStringLiteral("^#[0-9a-fA-F]{6}$"));
-    return color.size() == 7 && rgb.match(color).hasMatch();
-}
-
-bool validCustomPalette(const QStringList &colors) {
-    if (colors.size() != 19) return false;
-    for (const QString &color : colors)
-        if (!validPaletteColor(color)) return false;
-    return true;
-}
 std::optional<QStringList> repairPaletteContrast(const QStringList &colors) {
-    if (!validCustomPalette(colors)) return std::nullopt;
     palettecontrast::Palette input{};
     for (int i=0; i<19; ++i) {
         const QColor c(colors.at(i));
@@ -287,57 +263,25 @@ QIcon themePreviewIcon(const QString &id) {
     return QIcon(preview);
 }
 
-static bool validFontName(const QString &s) {
-    return s.size() <= 160 && !s.contains(QLatin1Char('"')) && !s.contains(QLatin1Char('\\')) &&
-           !s.contains(QLatin1Char(';')) && !s.contains(QLatin1Char('{')) && !s.contains(QLatin1Char('}')) &&
-           std::none_of(s.cbegin(), s.cend(), [](QChar c) { return c.category() == QChar::Other_Control; });
-}
-Typography typographyPreference() {
-    const auto v = settings().value(QStringLiteral("ui/typography/v1")).toStringList();
-    if (v.size() != 3 || !validFontName(v[0]) || !validFontName(v[1])) return {};
-    bool ok = false; const int points = v[2].toInt(&ok);
-    return ok && points >= 8 && points <= 14 ? Typography{v[0], v[1], points} : Typography{};
-}
-static QString mix(const QColor &x, const QColor &y, double t);
-/// `colors` with the preferred accent in place of its own. The accent is darkened or lightened until it is
-/// readable on this palette's surfaces; one that cannot be leaves the palette as it is.
-static QStringList withAccent(const QStringList &colors) {
-    if (g_accent.isEmpty()) return colors;
-    QStringList out = colors;
-    out[11] = g_accent;
-    out[12] = mix(QColor(g_accent), QColor(colors.at(2)), 0.35);
-    const auto readable = repairPaletteContrast(out);
-    if (!readable) return colors;
-    out[11] = readable->at(11);
-    out[12] = readable->at(12);
-    return out;
-}
-
 static bool setTokens(const QString &id, const QStringList &colors) {
-    // Validate the entire palette before modifying any stable token storage.
-    if (!validCustomPalette(colors)) return false;
+    if (colors.isEmpty()) return false;  // no such theme
     const char **tok[] = {&BG0, &BG1, &BG2, &BG3, &BG4, &WELL, &BORDER, &BORDER_SOFT, &FG, &FG_DIM, &MUTED,
                           &ACCENT, &ACCENT_SOFT, &OK, &WARN, &DANGER, &DANGER_SOFT, &INFO, &PURPLE};
-    const QStringList shown = withAccent(colors);
     for (int i = 0; i < 19; ++i) {
         // Every code unit is known ASCII and the string has exactly seven units.
         // Avoid the fixed-width memcpy from a QByteArray empty-storage pointer under LTO.
-        const QString &value = shown.at(i);
+        const QString &value = colors.at(i);
         for (int j = 0; j < 7; ++j) activeStorage[i][j] = value.at(j).toLatin1();
         activeStorage[i][7] = '\0';
         *tok[i] = activeStorage[i].data();
     }
     g_current = id;
-    g_activeColors = colors;  // without the accent: compared with the palette's source
+    g_activeColors = colors;
     g_sheetCurrent = false;
     return true;
 }
 
 void load() {
-    g_typography = typographyPreference();
-    g_compact = settings().value(QStringLiteral("ui/compact_density"), false).toBool();
-    const QString accent = settings().value(QStringLiteral("ui/accent")).toString();
-    g_accent = validPaletteColor(accent) ? accent : QString();
     const QString want = settings().value(QStringLiteral("theme")).toString();
     const auto colors = lookupPalette(want);
     if (!setTokens(want, colors))
@@ -376,7 +320,6 @@ QColor contrastingTextColor(const QColor &background) {
     return contrastRatio(dark, background) >= contrastRatio(light, background) ? dark : light;
 }
 QList<ContrastCheck> contrastChecks(const QStringList &colors) {
-    if (!validCustomPalette(colors)) return {};
     QList<ContrastCheck> checks;
     auto add = [&](int fg, int bg, double target, bool exempt = false) {
         checks << ContrastCheck{contrastRatio(QColor(colors.at(fg)), QColor(colors.at(bg))), target, exempt};
@@ -575,7 +518,7 @@ QLabel[role="value"] { color: @FG; font-weight: 600; }
 QFrame#telemetryReading { background: @WELL_FACE; border: 1px solid @BORDER_SOFT;
   border-top-color: @RAIL_SHADE; border-bottom-color: @BORDER; border-radius: 6px; }
 QLabel[role="telemetryValue"] { color: @FG; font-size: 11pt; font-weight: 700; }
-/* Integer point sizes follow the typography preference. Keep titles quieter than readings. */
+/* Keep titles quieter than readings. */
 /* Text tones (setProperty("tone", …)) instead of per-widget color stylesheets: follow theme switches. */
 *[tone="muted"] { color: @MUTED; }
 *[tone="dim"] { color: @FG_DIM; }
@@ -837,10 +780,9 @@ QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { backgro
     const QColor highlight = isLight ? well : foreground;
     // Longest names first so @BG doesn't eat @BG0 etc.
     // Experimental card head: the title 6 px below the edge, content one GAP_S below the title.
-    // Measured from the scaled section font, so a larger typography preference keeps the gap.
     const auto lineHeight = [](int pt, bool bold) {
         QFont f = QApplication::font();
-        f.setPointSizeF(qMax(6.0, pt * double(g_typography.points) / FONT_PT));
+        f.setPointSizeF(pt);
         f.setBold(bold);
         return QFontMetrics(f).height();
     };
@@ -900,21 +842,6 @@ QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { backgro
         s.replace(QStringLiteral("-OFF.png)"), QStringLiteral(".png)"));
     }
     if (textOnAccent() == QColor(Qt::white)) s.replace(QStringLiteral("check.png)"), QStringLiteral("check-light.png)"));
-    if (g_compact) s += QStringLiteral(R"QSS(
-QPushButton { padding: 2px 6px; }
-QLineEdit, QSpinBox, QComboBox { padding-top: 1px; padding-bottom: 1px; }
-QTabBar::tab { padding-top: 3px; padding-bottom: 3px; }
-QTreeView::item, QTableView::item { padding: 1px 3px; }
-QHeaderView::section { padding: 3px 5px; }
-)QSS");
-    if (g_typography.points != FONT_PT) {
-        // Scale every point-size token in the shared QSS, preserving relative hierarchy.
-        const QRegularExpression re(QStringLiteral(R"(font-size:\s*(\d+)pt)"));
-        auto it = re.globalMatch(s); QList<QPair<qsizetype, QPair<qsizetype, QString>>> changes;
-        while (it.hasNext()) { const auto m = it.next(); changes.append({m.capturedStart(1), {m.capturedLength(1), QString::number(qMax(6, qRound(m.captured(1).toInt() * double(g_typography.points) / FONT_PT)))}}); }
-        for (auto i = changes.crbegin(); i != changes.crend(); ++i) s.replace(i->first, i->second.first, i->second.second);
-    }
-    if (!g_numericFamily.isEmpty()) s += QStringLiteral("\nQAbstractSpinBox { font-family: \"%1\"; }\n").arg(g_numericFamily);
     return s;
 }
 
@@ -927,7 +854,7 @@ class Style : public QProxyStyle {
 public:
     using QProxyStyle::QProxyStyle;
     int pixelMetric(PixelMetric m, const QStyleOption *o = nullptr, const QWidget *w = nullptr) const override {
-        if (m == PM_LayoutHorizontalSpacing || m == PM_LayoutVerticalSpacing) return g_compact ? 2 : 4;
+        if (m == PM_LayoutHorizontalSpacing || m == PM_LayoutVerticalSpacing) return 4;
         // Experimental cards: the style sheet's padding is the whole inset. Without this the
         // default child margin (9 px) was added on top of it, inside every card.
         if (w && (m == PM_LayoutLeftMargin || m == PM_LayoutTopMargin ||
@@ -938,7 +865,7 @@ public:
     // Used per widget pair when the layout has no spacing at all (the nested case).
     int layoutSpacing(QSizePolicy::ControlType, QSizePolicy::ControlType, Qt::Orientation,
                       const QStyleOption * = nullptr, const QWidget * = nullptr) const override {
-        return g_compact ? 2 : 4;
+        return 4;
     }
 };
 } // namespace
@@ -946,23 +873,13 @@ public:
 void applyBase(QApplication &app) {
     // Fusion honours all of the QSS; native styles each ignore a different subset.
     app.setStyle(new Style(QStyleFactory::create(QStringLiteral("Fusion"))));
-    const auto installed = QFontDatabase::families();
-    QFont font = app.font();
-    if (!g_typography.family.isEmpty() && installed.contains(g_typography.family)) font.setFamily(g_typography.family);
-    if (!g_typography.family.isEmpty() || g_typography.points != FONT_PT) { font.setPointSize(g_typography.points); app.setFont(font); }
-    g_numericFamily.clear();
-    if (!g_typography.numericFamily.isEmpty()) {
-        const QString chosen = installed.contains(g_typography.numericFamily) && QFontDatabase::isFixedPitch(g_typography.numericFamily)
-                ? g_typography.numericFamily : QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
-        if (validFontName(chosen)) g_numericFamily = chosen;
-    }
     app.setPalette(palette());
 }
 
 // Refresh presentation only; do not reconstruct pages or invoke hardware probes.
 static bool applyPaletteSnapshot(QApplication &app, const QString &id, const QStringList &colors) {
     if (QThread::currentThread() != app.thread() || g_refreshing) return false;
-    // Compare the actual values too: a custom edit or a Plasma update keeps its ID.
+    // Compare the actual values too: a Plasma update keeps its ID.
     if (g_sheetCurrent && id == g_current && colors == g_activeColors) return true;
     if (!setTokens(id, colors)) return false;
     const QScopedValueRollback<bool> refreshing(g_refreshing, true);
@@ -1061,7 +978,7 @@ void applySheet(QApplication &app) {
 bool applyLivePreference(QApplication &app, const QString &id) {
     if (QThread::currentThread() != app.thread() || g_refreshing) return false;
     const QStringList colors = lookupPalette(id);
-    if (!validCustomPalette(colors)) return false;
+    if (colors.isEmpty()) return false;
     // Do not change the live palette if the preference cannot be persisted.
     auto s = settings();
     s.setAtomicSyncRequired(true);

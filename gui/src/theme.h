@@ -32,29 +32,25 @@ inline constexpr int FONT_PT = 9, RADIUS = 14;
 inline constexpr int GAP_XS = 4, GAP_S = 8, GAP_M = 12, GAP_L = 16, GAP_XL = 24;
 /// Control height: buttons, line edits, combos and spin boxes on one row line up.
 inline constexpr int CONTROL_H = 24;
-/// Type scale (points at the default 9 pt; the typography preference scales all four).
+/// Type scale (points).
 inline constexpr int SECTION_PT = 10, SMALL_PT = 8;
 /// Premade palettes: (id, display name), in menu order.
 QList<QPair<QString, QString>> themes();
 QString currentTheme();
 /// Three-colour preview for the theme combobox; no theme changes or I/O.
 QIcon themePreviewIcon(const QString &id);
-struct Typography { QString family, numericFamily; int points = FONT_PT; };
 /// Titles of pages, cards and groups: the accent, which every palette keeps readable on its
 /// surfaces. Light palettes keep the text colour.
 const char *heading();
-Typography typographyPreference();
 /// Reads the saved choice (~/.config/ryzen-curve-optimizer/gui.ini) and sets the tokens.
 void load();
 QStringList paletteColors(const QString &id);
 struct ContrastCheck { double ratio, target; bool exempt = false; };
-/// WCAG sRGB contrast for opaque colors; invalid palette -> no checks.
+/// WCAG sRGB contrast for opaque colors.
 double contrastRatio(const QColor &a, const QColor &b);
 QColor contrastingTextColor(const QColor &background);
 QList<ContrastCheck> contrastChecks(const QStringList &colors);
-bool validPaletteColor(const QString &color);
-bool validCustomPalette(const QStringList &colors);
-/// Draft-only correction of the audited opaque token pairs; no settings or hardware writes.
+/// Correction of the audited opaque token pairs; nullopt when the surfaces leave no room.
 std::optional<QStringList> repairPaletteContrast(const QStringList &colors);
 /// Quit, then start again in place with the window open (main() does the exec).
 void setRestartGuard(std::function<bool()> guard);
