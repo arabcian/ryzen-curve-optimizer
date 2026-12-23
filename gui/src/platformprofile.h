@@ -1,6 +1,6 @@
 #pragma once
 // Read-only access to the platform-profile class interface — port of
-// platform_profile.py. Writes go through legion-profile-helper.
+// platform_profile.py.
 //
 // Custom mode only works via /sys/class/platform-profile/*/profile: the
 // legacy /sys/firmware/acpi/platform_profile store rejects "custom" with

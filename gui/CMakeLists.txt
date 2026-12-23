@@ -37,7 +37,6 @@ add_executable(ryzen-curve-optimizer
     src/notify.cpp     src/notify.h
     src/platformprofile.cpp src/platformprofile.h
     src/sysinfo.cpp    src/sysinfo.h
-    src/userhelper.cpp src/userhelper.h
     src/sysfs.h
 )
 

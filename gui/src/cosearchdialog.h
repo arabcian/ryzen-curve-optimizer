@@ -152,7 +152,7 @@ private:
 
     std::uint64_t cpuLease_ = 0; // retained until stock reset/throughput actually exits
     QDBusUnixFileDescriptor sleepInhibitor_;
-    bool pausedMeasurement_ = false, restoringProfile_ = false, safeModeRequested_ = false;
+    bool pausedMeasurement_ = false, safeModeRequested_ = false;
     std::function<void()> resumeWork_;
     QString measurementProfile_;
     bool running_ = false, abort_ = false, applying_ = false, resetting_ = false, finished_ = false;

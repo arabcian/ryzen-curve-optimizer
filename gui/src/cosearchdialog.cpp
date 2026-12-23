@@ -1772,11 +1772,11 @@ void CoSearchDialog::updateMeasurementPause() {
         if (perfTest_) perfTest_->kill();
         resume_->show();
         stop_->setEnabled(true);
-        note(onAc ? tr("The power profile changed. Resume to restore the search profile and repeat the interrupted measurement.")
+        note(onAc ? tr("The power profile changed. Set it back to \"%1\" and select Resume benchmark to repeat the interrupted measurement.").arg(measurementProfile_)
                   : tr("Benchmark paused. Reconnect the charger and select Resume benchmark."), theme::WARN);
     }
     if (pausedMeasurement_)
-        resume_->setEnabled(onAc && !test_ && !perfTest_ && !applying_ && !sceneApplying_ && !restoringProfile_ && bool(resumeWork_));
+        resume_->setEnabled(onAc && !test_ && !perfTest_ && !applying_ && !sceneApplying_ && bool(resumeWork_));
 }
 
 bool CoSearchDialog::deferMeasurement(std::function<void()> resume) {
@@ -1819,37 +1819,21 @@ void CoSearchDialog::restartInterruptedTrial() {
 void CoSearchDialog::resumeMeasurement() {
     if (!pausedMeasurement_ || !resume_->isEnabled() || scenes::onAc() == std::optional<bool>(false)) return;
     if (running_ && stopIfSuspended()) return;
-    const auto continueWork = [this] {
-        if (scenes::onAc() == std::optional<bool>(false)) { updateMeasurementPause(); return; }
-        if (running_ && (scenes::gameSessions() > 0 || scenes::activeScene() != startScene_
-            || ((trial_ || confirmPassed_) && curvestate::record("cpu") != expectedCurveRecord_))) {
-            reset(tr("Scene or CPU curve changed while the benchmark was paused."));
-            return;
-        }
-        pausedMeasurement_ = false;
-        resume_->hide();
-        if (!running_) stop_->setEnabled(false);
-        note(tr("Resuming the benchmark."), theme::INFO);
-        if (auto resume = std::exchange(resumeWork_, {})) resume();
-    };
-    const auto handler = pp::primaryHandler();
-    const auto current = pp::currentProfile(handler);
-    if (measurementProfile_.isEmpty() || current == measurementProfile_) { continueWork(); return; }
-    restoringProfile_ = true;
-    resume_->setEnabled(false);
-    QJsonObject req{{"profile", measurementProfile_}};
-    if (handler) req["handler"] = handler->node;
-    privileged::runUntilExit(privileged::helperPath("legion-profile-helper"), req, this,
-        [this, continueWork, handler](const privileged::Result &r) {
-            restoringProfile_ = false;
-            if (abort_ || safeModeRequested_) { cancel(); return; }
-            if (!r.ok() || pp::currentProfile(handler) != measurementProfile_) {
-                note(tr("The search power profile could not be restored. The benchmark is still paused."), theme::WARN);
-                updateMeasurementPause();
-                return;
-            }
-            continueWork();
-        }, 120000, {}, cpuLease_);
+    // Nothing here writes the platform profile: it has to be set back by hand.
+    if (!measurementProfile_.isEmpty() && pp::currentProfile(pp::primaryHandler()) != measurementProfile_) {
+        note(tr("The power profile is still not \"%1\". The benchmark is still paused.").arg(measurementProfile_), theme::WARN);
+        return;
+    }
+    if (running_ && (scenes::gameSessions() > 0 || scenes::activeScene() != startScene_
+        || ((trial_ || confirmPassed_) && curvestate::record("cpu") != expectedCurveRecord_))) {
+        reset(tr("Scene or CPU curve changed while the benchmark was paused."));
+        return;
+    }
+    pausedMeasurement_ = false;
+    resume_->hide();
+    if (!running_) stop_->setEnabled(false);
+    note(tr("Resuming the benchmark."), theme::INFO);
+    if (auto resume = std::exchange(resumeWork_, {})) resume();
 }
 
 void CoSearchDialog::beginRecovery() {
@@ -2753,12 +2737,6 @@ void CoSearchDialog::cancel() {
     if (recoveryBusy_) {
         recoveryCancelled_ = true; stop_->setEnabled(false);
         note(tr("Recovery cancellation requested; waiting for the current helper to finish. The journal is protected."), theme::WARN);
-        return;
-    }
-    if (restoringProfile_) {
-        abort_ = true;
-        stop_->setEnabled(false);
-        resume_->setEnabled(false);
         return;
     }
     if (!running_ && finalizing_) {

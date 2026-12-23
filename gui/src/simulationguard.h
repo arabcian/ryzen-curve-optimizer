@@ -20,7 +20,7 @@
 
 namespace simulationguard {
 inline std::atomic<bool> active{false};
-inline std::atomic<unsigned> blockedRoot{0}, blockedUser{0};
+inline std::atomic<unsigned> blockedRoot{0};
 inline bool readOnlyFixture(const char *path) {
     struct stat st{}; struct statfs fs{}; struct statvfs v{};
     return ::lstat(path, &st) == 0 && S_ISDIR(st.st_mode) &&

@@ -926,8 +926,8 @@ Daha az negatif yapın ya da artık güvenmiyorsanız korumayı Crash korumalar�
             <translation>Saat esnemesi kontrolü: %1 üzerinde stoktakinden düşük iş hacmi. O ofsette saat esnemesi veya daha düşük boost var: orada 1-2 puan daha az negatif daha hızlı olabilir.</translation>
         </message>
         <message>
-            <source>The power profile changed. Resume to restore the search profile and repeat the interrupted measurement.</source>
-            <translation>Güç profili değişti. Arama profilini geri yükleyip yarım kalan ölçümü tekrarlamak için devam edin.</translation>
+            <source>The power profile changed. Set it back to &quot;%1&quot; and select Resume benchmark to repeat the interrupted measurement.</source>
+            <translation>Güç profili değişti. Yarım kalan ölçümü tekrarlamak için profili yeniden &quot;%1&quot; yapıp Ölçüme devam et düğmesini seçin.</translation>
         </message>
         <message>
             <source>Benchmark paused. Reconnect the charger and select Resume benchmark.</source>
@@ -954,8 +954,8 @@ Daha az negatif yapın ya da artık güvenmiyorsanız korumayı Crash korumalar�
             <translation>Ölçüm devam ediyor.</translation>
         </message>
         <message>
-            <source>The search power profile could not be restored. The benchmark is still paused.</source>
-            <translation>Aramanın güç profili geri yüklenemedi. Ölçüm duraklatılmış durumda.</translation>
+            <source>The power profile is still not &quot;%1&quot;. The benchmark is still paused.</source>
+            <translation>Güç profili hâlâ &quot;%1&quot; değil. Ölçüm duraklatılmış durumda.</translation>
         </message>
         <message>
             <source>Invalid CO search journal</source>
