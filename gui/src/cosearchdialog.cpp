@@ -2791,8 +2791,7 @@ void CoSearchDialog::requestStockReset(const QString &reason) {
     if (!running_ || !resetting_) return;
     // An emergency reset may have started while the search owned the lease.
     // Wait asynchronously; never let the orchestrated reset overtake a live write.
-    if (privileged::resourceActive(QStringLiteral("ryzen-curve-optimizer-helper")) ||
-        privileged::resourceActive(QStringLiteral("intel-uv-helper"))) {
+    if (privileged::resourceActive(QStringLiteral("ryzen-curve-optimizer-helper"))) {
         pendingStockReset_ = reason;
         return;
     }
