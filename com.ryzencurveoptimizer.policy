@@ -46,8 +46,8 @@
 
   <!--
     Read-only kernel-log reader (CO Search: machine checks, lockups, oopses during a trial). It
-    writes nothing, so a local active session may run it without a password; any other session
-    authenticates. exec.path is rewritten by install.sh like the one above.
+    writes nothing, but the kernel log is not for every user: the rules file lets an administrator
+    at the machine run it without a password; this default (no rule matched) asks once. exec.path is rewritten by install.sh like the one above.
   -->
   <action id="com.ryzencurveoptimizer.read-health">
     <description>Read the kernel log for Ryzen Curve Optimizer stability checks</description>
@@ -58,7 +58,7 @@
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>yes</allow_active>
+      <allow_active>auth_admin_keep</allow_active>
     </defaults>
 
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/ryzen-curve-optimizer/health-reader</annotate>

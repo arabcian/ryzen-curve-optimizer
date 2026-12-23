@@ -162,7 +162,7 @@ works) and written into `/etc/polkit-1/rules.d/49-ryzen-curve-optimizer.rules`:
 
 | Level | Behaviour |
 |---|---|
-| 1 | a `wheel` or `sudo` member at the machine (local, active session) applies without a password |
+| 1 | an administrator at the machine (local, active session) applies without a password |
 | 2 (default) | the same session is asked for the administrator password (polkit caches it briefly) |
 
 Everyone else — SSH, another seat, a fast-user-switched session, service accounts —
@@ -174,8 +174,18 @@ The prompt is not what keeps a bad value out — the helper re-validates every r
 itself. An upgrade keeps the level of the installed rules file. Rerun `install.sh` with
 `--security-level=N` to change it.
 
+An administrator is a member of one of the groups `wheel`, `sudo` and `admin` that exist
+at install time. On a distribution with another administrator group, give it with
+`--admin-group=G1,G2` (`RCO_ADMIN_GROUPS` also works); with none, nobody is password-free.
+An upgrade keeps the groups of the installed rules file.
+
 The live monitor (*VID + power*) runs through the same helper and action, so at level 2
 it asks for the password when you switch it on. It is off by default.
+
+CO Search reads the kernel log through a second action, `com.ryzencurveoptimizer.read-health`,
+pinned to the read-only `health-reader`. An administrator at the machine runs it without a
+password at every level; another local active session enters the administrator password once
+(polkit's cache window), and every other session each time.
 
 ## Requirements
 

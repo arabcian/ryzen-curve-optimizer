@@ -7,14 +7,21 @@
 #   DESTDIR=/tmp/stage ./install.sh         staged install (packaging)
 #   sudo ./install.sh --no-build            install what is already built
 #   sudo ./install.sh --security-level=N    1 or 2 (see below)
+#   sudo ./install.sh --admin-group=G1,G2   administrator groups (see below)
 #
 # Security level (polkit, who may apply offsets without a password):
-#   1  a wheel/sudo member at the machine (local, active session) is silent.
+#   1  an administrator at the machine (local, active session) is silent.
 #   2  every apply asks for the administrator password (polkit caches it
 #      briefly). Default; it is also what the old Python applet did.
 #   Everyone else (SSH, other seats) is always asked. Asked interactively when
 #   not given and nothing is installed yet; RCO_SECURITY_LEVEL works too.
 #   An upgrade keeps the level of the installed rules file.
+#
+# Administrators (level 1, and the password-free kernel-log reader): members of
+# the groups wheel, sudo and admin that exist here. A distribution with another
+# administrator group: --admin-group=G1,G2 (RCO_ADMIN_GROUPS works too). An
+# upgrade keeps the groups of the installed rules file. With none, nobody is
+# password-free.
 #
 # Installed layout (PREFIX=/usr):
 #   /usr/bin/ryzen-curve-optimizer                                     GUI (0755 root:root)
@@ -48,13 +55,15 @@ LEGACY_HELPER="ryzen_curve_optimizer_helper.py"
 PREFIX="${PREFIX:-/usr}"
 DESTDIR="${DESTDIR:-}"
 SECLEVEL="${RCO_SECURITY_LEVEL:-}"
+ADMIN_GROUPS="${RCO_ADMIN_GROUPS:-}"
 BUILD=1 HARDEN=1
 for a in "$@"; do
     case "$a" in
         --no-build) BUILD=0 ;;
         --no-harden) HARDEN=0 ;;
         --security-level=*) SECLEVEL="${a#*=}" ;;
-        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        --admin-group=*) ADMIN_GROUPS="${a#*=}" ;;
+        -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
         *) echo "unknown option: $a" >&2; exit 2 ;;
     esac
 done
@@ -104,13 +113,35 @@ if [ -z "$SECLEVEL" ]; then
     SECLEVEL=2
     if [ -z "$DESTDIR" ] && [ -t 0 ]; then
         echo "Polkit security level for the root helper:"
-        echo "  1) password-free for an administrator (wheel or sudo) at the machine"
+        echo "  1) password-free for an administrator (wheel, sudo or --admin-group) at the machine"
         echo "  2) every apply asks for the administrator password (polkit caches it briefly)  [default]"
         ans=""; read -r -p "Level [2]: " ans || true
         [ -n "$ans" ] && SECLEVEL="$ans"
     fi
 fi
 case "$SECLEVEL" in 1|2) ;; *) die "invalid security level '$SECLEVEL' (use 1 or 2)" ;; esac
+
+# ── Administrator groups ──────────────────────────────────────────────
+# Upgrade: keep the groups of the rules file being replaced; otherwise those of wheel, sudo and admin
+# that exist. Written into the rules as a JS array of names (validated, so nothing else gets in).
+if [ -z "$ADMIN_GROUPS" ] && [ -f "$OLDRULES" ]; then
+    ADMIN_GROUPS="$(sed -n 's/^var ADMIN_GROUPS = \[\(.*\)\];$/\1/p' "$OLDRULES" | tr -d '" ' | head -n1)"
+    [ -n "$ADMIN_GROUPS" ] && info "Keeping administrator groups $ADMIN_GROUPS from the installed rules."
+fi
+if [ -z "$ADMIN_GROUPS" ]; then
+    for g in wheel sudo admin; do
+        getent group "$g" >/dev/null 2>&1 && ADMIN_GROUPS="${ADMIN_GROUPS:+$ADMIN_GROUPS,}$g"
+    done
+fi
+ADMIN_GROUPS_JS=""
+IFS=',' read -r -a admin_list <<< "$ADMIN_GROUPS"
+for g in "${admin_list[@]}"; do
+    [[ "$g" =~ ^[a-z_][a-z0-9_-]*\$?$ ]] || die "invalid administrator group name '$g'"
+    [ -n "$DESTDIR" ] || getent group "$g" >/dev/null || warn "administrator group '$g' does not exist here"
+    ADMIN_GROUPS_JS="${ADMIN_GROUPS_JS:+$ADMIN_GROUPS_JS, }\"$g\""
+done
+ADMIN_GROUPS_JS="[$ADMIN_GROUPS_JS]"
+[ "$ADMIN_GROUPS_JS" != "[]" ] || warn "no administrator group (wheel, sudo, admin) found: nobody is password-free; use --admin-group=G1,G2"
 
 as_user() { if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then sudo -u "$SUDO_USER" "$@"; else "$@"; fi; }
 
@@ -225,8 +256,9 @@ for pair in "$HELPER_NAME:$HELPER_RUNTIME_PATH" "$HEALTH_NAME:$HEALTH_RUNTIME_PA
     grep -qF ">${pair#*:}<" "$POLICY_DIR/$POLICY_NAME" || die "failed to set exec.path of ${pair%%:*} in the installed policy file"
 done
 
-info "Installing polkit rules (security level $SECLEVEL): $POLKIT_RULESDIR/$RULES_NAME"
-sed -e "s|@HELPER@|$HELPER_RUNTIME_PATH|g" -e "s|@HEALTH@|$HEALTH_RUNTIME_PATH|g" -e "s|@SECLEVEL@|$SECLEVEL|g" "$RULES_NAME" > "$RULES_DIR/$RULES_NAME"
+info "Installing polkit rules (security level $SECLEVEL, administrators: ${ADMIN_GROUPS:-none}): $POLKIT_RULESDIR/$RULES_NAME"
+sed -e "s|@HELPER@|$HELPER_RUNTIME_PATH|g" -e "s|@HEALTH@|$HEALTH_RUNTIME_PATH|g" -e "s|@SECLEVEL@|$SECLEVEL|g" \
+    -e "s|@ADMIN_GROUPS@|$ADMIN_GROUPS_JS|g" "$RULES_NAME" > "$RULES_DIR/$RULES_NAME"
 chmod 0644 "$RULES_DIR/$RULES_NAME"
 [ -n "$DESTDIR" ] || chown root:root "$RULES_DIR/$RULES_NAME"
 

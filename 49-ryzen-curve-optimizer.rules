@@ -5,8 +5,12 @@
  * password. The security level is chosen at install time
  * (install.sh --security-level=N) and substituted below.
  *
- *   1  a member of `wheel` or `sudo` sitting at the machine (local + active
- *      session) runs the helper silently.
+ *   1  an administrator sitting at the machine (local + active session) runs
+ *      the helper silently.
+ *
+ * An administrator is a member of one of ADMIN_GROUPS: install.sh fills in the
+ * groups of wheel, sudo and admin that exist (--admin-group=G1,G2 for a
+ * distribution with another one). An empty list makes nobody silent.
  *   2  no silent grants: the same session gets auth_admin_keep (one password,
  *      then polkit's own cache window). Default.
  *
@@ -39,23 +43,29 @@
  * at level 2 it asks for the password when it is switched on.
  */
 
-// Only a local, active session of an admin (wheel or sudo) is granted silently;
+// Only a local, active session of an admin (one of ADMIN_GROUPS) is granted silently;
 // everyone else (SSH, other seats, service accounts) gets auth_admin.
+var ADMIN_GROUPS = @ADMIN_GROUPS@;
 function adminAtConsole(subject) {
     return subject.local && subject.active &&
-        (subject.isInGroup("wheel") || subject.isInGroup("sudo"));
+        ADMIN_GROUPS.some(function (g) { return subject.isInGroup(g); });
 }
 var HELPER = "@HELPER@";
 var SECURITY_LEVEL = @SECLEVEL@;
 var HEALTH = "@HEALTH@";
 var ACTION_IDS = ["com.ryzencurveoptimizer.set-curve"];
-// The read-only kernel-log reader: silent for a local active session at every level, password otherwise.
+// The read-only kernel-log reader: silent for an admin at the machine at every level; another local
+// active session authenticates once (polkit's cache window: CO Search calls it again and again);
+// every other session each time.
 var READ_ONLY_IDS = ["com.ryzencurveoptimizer.read-health"];
 
 polkit.addRule(function (action, subject) {
     var readOnly = READ_ONLY_IDS.indexOf(action.id) >= 0 ||
         (action.id === "org.freedesktop.policykit.exec" && action.lookup("program") === HEALTH);
-    if (readOnly) { return subject.local && subject.active ? polkit.Result.YES : polkit.Result.AUTH_ADMIN; }
+    if (readOnly) {
+        if (adminAtConsole(subject)) { return polkit.Result.YES; }
+        return subject.local && subject.active ? polkit.Result.AUTH_ADMIN_KEEP : polkit.Result.AUTH_ADMIN;
+    }
     // Any other com.ryzencurveoptimizer.* id is unknown to this file: password, never silent.
     if (action.id.indexOf("com.ryzencurveoptimizer.") === 0 && ACTION_IDS.indexOf(action.id) < 0) {
         return polkit.Result.AUTH_ADMIN;
